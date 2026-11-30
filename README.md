@@ -160,6 +160,10 @@ HOST=127.0.0.1 PORT=8000 python garmin_mcp_server.py # MCP at http://127.0.0.1:8
   regenerate it with the command in its header. Dependabot opens weekly update PRs.
 - If you intentionally change a tool's name or parameters, refresh the snapshot with
   `UPDATE_SNAPSHOT=1 pytest tests` and refresh the connector in Claude.
+- A secret scan ([gitleaks](https://github.com/gitleaks/gitleaks), rules in `.gitleaks.toml`)
+  checks the whole history on every push: tokens, the connector's secret path and personal
+  e-mail addresses fail the build. If you fork this repo, keep it on: your own fork is where a
+  pasted token would end up.
 
 ## License
 

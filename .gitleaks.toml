@@ -1,0 +1,26 @@
+# Secret scan for this public repo (runs in CI on every push, over the whole history).
+# Default gitleaks rules plus what is specific to this server.
+title = "garmin-coach-mcp"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "garmin-token-string"
+description = "Garmin token string from garmin_login.py (base64 JSON) or a JWT"
+regex = '''eyJ[A-Za-z0-9+/_=\-]{150,}'''
+keywords = ["eyj"]
+
+[[rules]]
+id = "mcp-secret-path"
+description = "Connector URL with its secret MCP_PATH"
+regex = '''/mcp/[A-Za-z0-9_\-]{16,}'''
+keywords = ["/mcp/"]
+[[rules.allowlists]]
+regexes = ['''/mcp/ci-test-secret''']
+
+[[rules]]
+id = "personal-email"
+description = "Personal e-mail address (commits use the GitHub noreply address)"
+regex = '''[A-Za-z0-9._%+\-]+@(gmail|googlemail|hotmail|outlook|live|yahoo|icloud|me|protonmail)\.com'''
+keywords = ["@gmail", "@googlemail", "@hotmail", "@outlook", "@live", "@yahoo", "@icloud", "@me.", "@protonmail"]

@@ -44,7 +44,7 @@ def test_secret_is_masked_in_every_log_record(m):
 
 
 def test_errors_are_scrubbed(m):
-    raw = ("fallo para persona@example.com token=AbCdEf0123456789AbCdEf0123456789xyz "
+    raw = ("fallo para persona@example.com token=AbCdEf0123456789AbCdEf0123456789xyz "  # gitleaks:allow (fake token)
            "uuid 123e4567-e89b-12d3-a456-426614174000 url https://x.test/a?ticket=secret")
     out = m._scrub(raw)
     for leaked in ("persona@example.com", "AbCdEf0123456789AbCdEf0123456789xyz",
