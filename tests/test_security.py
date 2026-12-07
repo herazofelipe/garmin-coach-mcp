@@ -271,3 +271,61 @@ def test_cause_text_keeps_error_names_but_scrubs_secrets(m):
         text = m._cause_text(exc)
     assert "GarminConnectAuthenticationError" in text and "401" in text
     assert "persona@example.com" not in text
+
+
+# --------------------------------------------------------------------------- #
+# Stale GARMIN_TOKENS after a restart: fall back to e-mail/password, once
+# --------------------------------------------------------------------------- #
+def _fake_garmin_class(m, token_error, log):
+    class FakeGarmin:
+        def __init__(self, email=None, password=None, **kw):
+            self.email = email
+
+        def login(self, tokens=None):
+            if tokens:                       # resuming from GARMIN_TOKENS
+                log.append("token")
+                raise token_error
+            log.append("credentials")
+    return FakeGarmin
+
+
+def _stale(m, text):
+    try:
+        raise m.GarminConnectConnectionError(text)
+    except m.GarminConnectConnectionError as inner:
+        try:
+            raise m.GarminConnectAuthenticationError("Failed to retrieve social profile") from inner
+        except m.GarminConnectAuthenticationError as exc:
+            return exc
+
+
+def test_stale_token_falls_back_to_credentials(m, monkeypatch):
+    log = []
+    monkeypatch.setattr(m, "Garmin", _fake_garmin_class(m, _stale(m, "API Error 401"), log))
+    monkeypatch.setattr(m, "GARMIN_TOKENS", "x" * 600)
+    monkeypatch.setattr(m, "GARMIN_EMAIL", "runner@example.com")
+    monkeypatch.setattr(m, "GARMIN_PASSWORD", "pw")
+    client = m._build_client()
+    assert log == ["token", "credentials"] and client.email == "runner@example.com"
+
+
+def test_rate_limited_token_does_not_try_credentials(m, monkeypatch):
+    log = []
+    monkeypatch.setattr(m, "Garmin", _fake_garmin_class(m, _stale(m, "429 Too Many Requests"), log))
+    monkeypatch.setattr(m, "GARMIN_TOKENS", "x" * 600)
+    monkeypatch.setattr(m, "GARMIN_EMAIL", "runner@example.com")
+    monkeypatch.setattr(m, "GARMIN_PASSWORD", "pw")
+    with pytest.raises(m.GarminConnectAuthenticationError):
+        m._build_client()
+    assert log == ["token"]
+
+
+def test_stale_token_without_credentials_still_fails_clearly(m, monkeypatch):
+    log = []
+    monkeypatch.setattr(m, "Garmin", _fake_garmin_class(m, _stale(m, "API Error 401"), log))
+    monkeypatch.setattr(m, "GARMIN_TOKENS", "x" * 600)
+    monkeypatch.setattr(m, "GARMIN_EMAIL", None)
+    monkeypatch.setattr(m, "GARMIN_PASSWORD", None)
+    with pytest.raises(m.GarminConnectAuthenticationError):
+        m._build_client()
+    assert log == ["token"]

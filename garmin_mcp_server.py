@@ -300,10 +300,27 @@ def _build_client(force_credentials: bool = False) -> Garmin:
 
     # 1) Camino rápido: resumir sesión desde el string de tokens (si no se fuerza login).
     if not force_credentials and GARMIN_TOKENS:
-        g = Garmin(is_cn=GARMIN_IS_CN)
-        # login() trata el argumento como DATA si len > 512; si no, como ruta.
-        g.login(GARMIN_TOKENS)
-        return g
+        try:
+            g = Garmin(is_cn=GARMIN_IS_CN)
+            # login() trata el argumento como DATA si len > 512; si no, como ruta.
+            g.login(GARMIN_TOKENS)
+            return g
+        except (GarminConnectAuthenticationError, GarminConnectConnectionError) as exc:
+            # Garmin rota el token de renovación en memoria; tras un reinicio del servidor
+            # el que quedó guardado en GARMIN_TOKENS puede estar ya invalidado (401). En ese
+            # caso se entra con correo y contraseña, una sola vez. Si Garmin está limitando
+            # (429), no se insiste: otro intento solo alarga el bloqueo.
+            cause = _cause_text(exc)
+            limited = any(k in cause for k in ("429", "Too Many", "TooMany"))
+            if limited or not (GARMIN_EMAIL and GARMIN_PASSWORD):
+                raise
+            logging.getLogger("garmin_mcp").warning(
+                "GARMIN_TOKENS ya no es válido (%s); entrando con correo y contraseña.",
+                cause[:120])
+            try:
+                return _login_with_credentials()
+            except Exception as exc2:
+                raise exc2 from exc
 
     # 2) Login con credenciales (sin MFA): es la red de seguridad ante token inválido.
     if GARMIN_EMAIL and GARMIN_PASSWORD:
