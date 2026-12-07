@@ -533,6 +533,7 @@ def _slim_activity_raw(a: dict) -> dict:
         "norm_power_w": g("normPower", "normalizedPower"),
         "aerobic_te": g("aerobicTrainingEffect", "trainingEffect"),
         "anaerobic_te": g("anaerobicTrainingEffect"),
+        "training_load": g("activityTrainingLoad"),
         "vo2max": g("vO2MaxValue"),
         "calories": g("calories"),
         # Biomecánica (cuando está disponible)

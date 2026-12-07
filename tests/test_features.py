@@ -186,3 +186,13 @@ def test_activity_analysis_keeps_all_garmin_stats(m, fake_garmin):
     for part in (r["laps"][0], r["blocks"][0]):
         assert part["gct_balance"] == {"left_pct": 49.3, "right_pct": 50.7}
         assert (part["vertical_osc_cm"], part["vertical_ratio_pct"]) == (9.1, 7.4)
+
+
+def test_activity_list_carries_training_load(m, fake_garmin):
+    """The dashboard's fitness/fatigue curve needs Garmin's load for every activity."""
+    fake_garmin({"get_activities_by_date": [
+        {"activityId": 7, "activityName": "Rodaje", "activityType": {"typeKey": "running"},
+         "startTimeLocal": "2026-12-01 06:00:00", "distance": 8000, "duration": 2700,
+         "activityTrainingLoad": 84.6}]})
+    r = m.garmin_get_activities_by_date("2026-12-01", "2026-12-01")
+    assert r["activities"][0]["training_load"] == 84.6
