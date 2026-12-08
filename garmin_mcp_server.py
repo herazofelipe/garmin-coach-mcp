@@ -5105,6 +5105,13 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
             return status
 
         r_eff = below_both(r_status, hr_base, lt_r) if reference_shift else r_status
+        # VFC "above" con la referencia desplazada: solo cuenta si también lo es a 180 días
+        # (salir de unas semanas bajas no es estar por encima de lo tuyo). "below" no se
+        # toca: una caída frente a lo reciente sigue siendo una señal para frenar.
+        h_eff = h_status
+        if shift["hrv"] and h_status == "above" and lt_h is not None \
+                and _where(base, lt_h) != "above":
+            h_eff = "within"
         ratio_eff = below_both(ratio_status, rbase, lt_q) if reference_shift else ratio_status
         if reference_shift and lt_r is not None and r_eff != "below" \
                 and hr_base is not None and hr_base > lt_r["low"]:
@@ -5154,7 +5161,8 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
 
         far = bool(band and base is not None
                    and base > band["mean"] + HRV_FAR_SD * band["sd"])
-        pat = _hrv_pattern(h_status, r_eff, ratio_eff, cv_status, sat, rhr_low_side, far)
+        far = far and h_eff == "above"
+        pat = _hrv_pattern(h_eff, r_eff, ratio_eff, cv_status, sat, rhr_low_side, far)
         last = raw.get(d1.isoformat()) or {}
         out: dict[str, Any] = {
             "date": d1.isoformat(),

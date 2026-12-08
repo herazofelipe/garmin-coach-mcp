@@ -249,3 +249,29 @@ def test_hrv_reference_days_is_bounded(m, fake_garmin):
     fake_garmin({"get_hrv_data_range": {"hrvSummaries": []}, "get_rhr_daily": []})
     assert "error" in m.garmin_hrv_analysis("2026-12-08", reference_days=10)
     assert "error" in m.garmin_hrv_analysis("2026-12-08", reference_days=400)
+
+
+def test_hrv_above_short_range_but_normal_long_term_is_not_high(m, fake_garmin):
+    """Real case 2026-12-08: weeks of low HRV pulled the short range down; a 7-day HRV
+    back at its long-term level then read as 'above' (vfc_alta_estable)."""
+    end = date(2026, 12, 8)
+    rnd = random.Random(5)
+    noise = {(end - timedelta(days=i)).isoformat(): rnd.gauss(0, 1) for i in range(260)}
+
+    def hrv(d):
+        k = (end - d).days
+        base = 42 if k <= 6 else 36 if k <= 80 else 44     # low weeks, then back to usual
+        return base * math.exp(0.04 * noise[d.isoformat()])
+
+    fake_garmin({
+        "get_hrv_data_range": lambda a, b: {"hrvSummaries": [
+            {"calendarDate": d.isoformat(), "lastNightAvg": round(hrv(d))} for d in _days(a, b)]},
+        "get_rhr_daily": lambda a, b: [{"calendarDate": d.isoformat(), "value": 50}
+                                       for d in _days(a, b)],
+        "get_hrv_data": {}, "get_rhr_day": {},
+    })
+    r = m.garmin_hrv_analysis(end.isoformat())
+    assert "error" not in r, r
+    assert r["hrv"]["status"] == "above" and r["reference"]["hrv_vs_long_term"] != "above"
+    assert r["reference_shift"] is True
+    assert r["pattern"] in ("estable", "inestable")
