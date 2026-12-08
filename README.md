@@ -67,7 +67,7 @@ bundle includes the two skills for $8 instead of $10.
 |---|---|
 | Activities | list, by date, last, full analysis (summary, laps, workout blocks, zones in minutes, optional weather; compact, ~5-10 KB), compare, progress summary, personal records |
 | Derived metrics | aerobic decoupling Pa:HR / Pw:HR on the active block, cardiac drift, HR recovery, HR curve |
-| HRV analysis | `garmin_hrv_analysis`: 7-day HRV baseline against your 60-day normal range, resting HR, HR-normalized HRV, day-to-day variation and a parasympathetic-saturation check, with a pattern and today's intensity |
+| HRV analysis | `garmin_hrv_analysis`: 7-day HRV baseline against your 90-day normal range (checked against 180 days), resting HR, HR-normalized HRV, day-to-day variation and a parasympathetic-saturation check, with a pattern and today's intensity |
 | Daily physiology | morning check, HRV (+detail), sleep, stress, Body Battery events, daily summary, altitude vitals, body composition, hydration |
 | Cycle & skin temperature | nightly skin-temperature deviation with biphasic shift detection, Garmin menstrual-cycle day/phase, `garmin_cycle_insights` (phase, ovulation and fertile-window estimates, evidence-based training considerations) |
 | Trends | `garmin_get_trend` for HRV, sleep, resting HR, stress, VO2max, SpO2, respiration, skin temperature, Body Battery, intensity minutes, hill and endurance score, up to 3 years (long ranges are split into chunks and merged; daily up to 62 days, weekly up to 400, monthly beyond); readiness range up to 366 days |
@@ -81,7 +81,7 @@ weather station, which can be tens of km away. The server also queries Open-Mete
 GPS point for the hours nearest start and end, and warns when Garmin's station is > 15 km away.
 
 **HRV analysis.** `garmin_hrv_analysis` reads the last 66 nights and compares your 7-day HRV
-baseline (ln rMSSD) with your own normal range (60-day mean ± 0.5 SD), together with resting HR,
+baseline (ln rMSSD) with your own normal range (90-day mean ± 0.5 SD, checked against a 180-day reference), together with resting HR,
 HR-normalized HRV and day-to-day variation. It returns a pattern (stable, accumulated fatigue,
 major stressor, saturation or fatigue, abnormally high HRV...) and today's intensity. It is
 built for any runner: every number is compared with the runner's own data, never with
@@ -191,7 +191,7 @@ cuestan $8 en lugar de $10 en el pack
 
 Al borrar entrenamientos, el servidor te pide confirmación (si tu cliente lo permite). El servidor publica además un skill gratuito por MCP (`garmin-connect-basics`) que le enseña al
 agente a usar bien estas herramientas. Incluye análisis de VFC frente a tu propio rango normal (`garmin_hrv_analysis`: línea base de 7
-días frente a 60 días, FC en reposo, VFC normalizada y variación día a día, con la intensidad
+días frente a 90 días (y 180 de referencia), FC en reposo, VFC normalizada y variación día a día, con la intensidad
 recomendada para hoy), temperatura de la piel (relojes con sensor Elevate Gen 5; no el Forerunner 965/265) y
 ciclo menstrual (si está activado en Garmin Connect) para organizar entrenamientos por fase y
 síntomas. Las estimaciones de ovulación y ventana fértil son orientativas: no es un dispositivo

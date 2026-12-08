@@ -81,8 +81,8 @@ def test_coach_guide_tool_matches_skill_when_present(m):
 # --------------------------------------------------------------------------- #
 END = date(2026, 11, 24)
 _rnd = random.Random(7)
-_n1 = {(END - timedelta(days=i)).isoformat(): _rnd.gauss(0, 1) for i in range(80)}
-_n2 = {(END - timedelta(days=i)).isoformat(): _rnd.gauss(0, 1) for i in range(80)}
+_n1 = {(END - timedelta(days=i)).isoformat(): _rnd.gauss(0, 1) for i in range(200)}
+_n2 = {(END - timedelta(days=i)).isoformat(): _rnd.gauss(0, 1) for i in range(200)}
 
 
 def _back(d):
@@ -196,3 +196,56 @@ def test_activity_list_carries_training_load(m, fake_garmin):
          "activityTrainingLoad": 84.6}]})
     r = m.garmin_get_activities_by_date("2026-12-01", "2026-12-01")
     assert r["activities"][0]["training_load"] == 84.6
+
+
+def test_hrv_reference_shift_case_2026_12_08(m, fake_garmin):
+    """Real case: resting HR 47-49 from March to August, 52.6-53 in September-October
+    (back at altitude, vaccines, return to training), 49 again now. Against a reference
+    window that sits on the atypical weeks, the normal 49 looks 'below' and used to give
+    vfc_normalizada_baja (fatigue). With the 180-day reference it must not."""
+    end = date(2026, 12, 8)
+    rnd = random.Random(11)
+    noise = {(end - timedelta(days=i)).isoformat(): (rnd.gauss(0, 1), rnd.gauss(0, 1))
+             for i in range(260)}
+
+    def back(d):
+        return (end - d).days
+
+    def rhr(d):
+        a, b = noise[d.isoformat()]
+        k = back(d)
+        if k <= 37:                       # November-December: back to his normal
+            return 49 + 0.5 * a
+        if k <= 99:                       # September-October: atypical
+            return 52.8 + 0.3 * a
+        return 48 + 0.6 * a               # March-August: usual level
+
+    def hrv(d):
+        a, b = noise[d.isoformat()]
+        return 45 * math.exp(0.08 * b)
+
+    fake_garmin({
+        "get_hrv_data_range": lambda a, b: {"hrvSummaries": [
+            {"calendarDate": d.isoformat(), "lastNightAvg": round(hrv(d))} for d in _days(a, b)]},
+        "get_rhr_daily": lambda a, b: [{"calendarDate": d.isoformat(), "value": round(rhr(d))}
+                                       for d in _days(a, b)],
+        "get_hrv_data": {}, "get_rhr_day": {},
+    })
+    short = m.garmin_hrv_analysis(end.isoformat(), reference_days=60)
+    assert "error" not in short, short
+    assert short["resting_hr"]["status"] == "below"          # the trap the old version fell in
+    assert short["reference_shift"] is True
+    assert short["pattern"] not in ("vfc_normalizada_baja", "saturacion_o_fatiga", "fatiga_acumulada")
+
+    r = m.garmin_hrv_analysis(end.isoformat())                # default: 90-day reference
+    assert "error" not in r, r
+    assert r["hrv"]["reference_days"] == 90
+    assert r["pattern"] in ("estable", "inestable") or r["reference_shift"] is True
+    assert r["pattern"] not in ("vfc_normalizada_baja", "saturacion_o_fatiga", "fatiga_acumulada")
+    assert r["reference"]["resting_hr_long_term_mean"] is not None
+
+
+def test_hrv_reference_days_is_bounded(m, fake_garmin):
+    fake_garmin({"get_hrv_data_range": {"hrvSummaries": []}, "get_rhr_daily": []})
+    assert "error" in m.garmin_hrv_analysis("2026-12-08", reference_days=10)
+    assert "error" in m.garmin_hrv_analysis("2026-12-08", reference_days=400)

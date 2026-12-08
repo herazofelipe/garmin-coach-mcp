@@ -12,11 +12,12 @@ against your own data, not absolute values or comparisons with other people.
 | Output | Method | Sources |
 |---|---|---|
 | Baseline | 7-day mean of ln rMSSD (Garmin nightly HRV), at least 3 nights | Plews 2012, 2013; Bellenger 2023 (AIS) |
-| Normal range | mean of the last 60 days ± 0.5 SD (provisional under 42 nights, none under 21) | Vesterinen 2016 (mean ± 0.5 SD); Bellenger 2023 (60 days, SWC = 0.5 × CV); Altini (60-day normal range) |
+| Normal range | mean of the last 90 days ± 0.5 SD (`reference_days`, 42-180; provisional under 42 nights, none under 21) | Vesterinen 2016 (mean ± 0.5 SD); Bellenger 2023 (~60 days, SWC = 0.5 × CV); Altini (60-day normal range). 90 by default so that a few atypical weeks do not become the whole reference |
+| Long-term reference | 180-day mean ± 0.5 SD of ln rMSSD, resting HR and normalized HRV. `reference_shift` when the status against the short range differs from the 180-day one or the means differ by more than 1 SD; then resting HR or normalized HRV "below" count only if also below the 180-day range | Design choice of this server (no published threshold) |
 | Decision | intensity only when the baseline is inside the range; low intensity or rest when it falls below; resume when it returns | Kiviniemi 2007; Vesterinen 2016; Javaloyes 2019 |
 | Resting HR | same baseline/range logic | Buchheit 2014; Altini |
 | Normalized HRV | ln rMSSD / mean RR (s), RR derived from Garmin's daily resting HR | Buchheit 2014; Plews 2017; Bulte 2025 |
-| Day-to-day variation | 7-day CV of ln rMSSD against its own 60-day values (± 1 SD; no published consensus threshold) | Plews 2012; Altini |
+| Day-to-day variation | 7-day CV of ln rMSSD against its own values over the reference window (± 1 SD; no published consensus threshold) | Plews 2012; Altini |
 | Parasympathetic saturation | low HRV with low HR and a weak (< 0.2) ln rMSSD–RR correlation over 2 or 6 weeks: flagged as possible, decided by context | Plews 2013, 2017; Buchheit 2014 |
 | Patterns | HRV × resting HR × ratio matrix; HRV moderately above range with low HR = coping well, above mean + 1 SD with low HR = abnormally high (possible functional overreaching) | Buchheit 2014 (Table 2); Le Meur 2013 |
 | Starting a loading block | a stable, in-range or rising baseline is a good moment; higher baseline vagal activity is associated with larger aerobic gains | Hautala 2003; Altini |

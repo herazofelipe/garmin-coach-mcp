@@ -836,6 +836,11 @@
     "default": false,
     "description": "añade las últimas 14 noches (rMSSD y FC en reposo).",
     "type": "boolean"
+   },
+   "reference_days": {
+    "default": 90,
+    "description": "días del rango normal, de 42 a 180 (por defecto 90).",
+    "type": "integer"
    }
   },
   "type": "object"

@@ -4736,8 +4736,15 @@ def garmin_cycle_insights(date: Optional[str] = None, lookback_days: int = 60) -
 #  - ln rMSSD de la VFC nocturna de Garmin (la transformación logarítmica reduce la
 #    heterocedasticidad; AIS 2023).
 #  - Línea base = media de 7 días (≥3 noches; Plews 2012/2013, AIS 2023).
-#  - Rango normal = media de los últimos 60 días ± 0,5 DE (Vesterinen 2016: media ±
-#    0,5·DE; AIS 2023: 60 días y SWC = 0,5·CV). Provisional con menos de 42 noches.
+#  - Rango normal = media de los últimos 90 días ± 0,5 DE (Vesterinen 2016: media ±
+#    0,5·DE; AIS 2023: ventana de ~60 días y SWC = 0,5·CV). 90 por defecto para que un
+#    período atípico de unas semanas no se vuelva toda la referencia; configurable con
+#    reference_days. Provisional con menos de 42 noches.
+#  - Referencia de largo plazo de 180 días: si el estado frente al rango corto no
+#    coincide con el de 180 días (o sus medias se separan más de 1 DE), la referencia
+#    está desplazada (reference_shift). Entonces una FC en reposo o una VFC normalizada
+#    "below" solo cuentan si también lo son frente a los 180 días: así un regreso a tu
+#    normal tras semanas atípicas no se lee como fatiga ni saturación.
 #  - FC en reposo con la misma lógica; VFC normalizada = ln rMSSD / RR (s)
 #    (Buchheit 2014; Plews 2017); CV de 7 días del ln rMSSD (Plews 2012).
 #  - Correlación ln rMSSD–RR en 2 y 6 semanas para la saturación parasimpática
@@ -4745,7 +4752,10 @@ def garmin_cycle_insights(date: Optional[str] = None, lookback_days: int = 60) -
 # Se interpreta la TENDENCIA (línea base), no la noche suelta, y las sensaciones
 # mandan sobre los datos (Alfonso 2025). La VFC sirve sobre todo para frenar.
 
-HRV_RANGE_DAYS = 60
+HRV_RANGE_DAYS = 90       # ventana del rango normal (configurable: reference_days)
+HRV_RANGE_MIN_DAYS, HRV_RANGE_MAX_DAYS = 42, 180
+HRV_LONG_DAYS = 180       # referencia de largo plazo
+HRV_SHIFT_SD = 1.0        # medias separadas más de 1 DE (de 180 días): referencia desplazada
 HRV_BASE_DAYS = 7
 HRV_MIN_WEEK = 3          # noches mínimas en 7 días para una línea base válida
 HRV_MIN_RANGE = 21        # noches mínimas para un rango normal
@@ -4942,12 +4952,14 @@ def _hrv_pattern(h: Optional[str], r: Optional[str], ratio: Optional[str],
 
 @_bg_tool(name="garmin_hrv_analysis",
           annotations={"title": "VFC frente a tu rango normal", **_RO_CYCLE})
-def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) -> dict:
+def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
+                        reference_days: int = HRV_RANGE_DAYS) -> dict:
     """Interpreta la VFC (HRV) nocturna y la FC en reposo frente al rango normal del corredor.
 
     Úsala antes de una sesión de calidad, al planificar la semana o cuando la VFC "baja"
-    preocupa. Calcula con los últimos 66 días: línea base de 7 días (ln rMSSD) frente al
-    rango normal de 60 días (media ± 0,5 DE), FC en reposo con la misma lógica, VFC
+    preocupa. Línea base de 7 días (ln rMSSD) frente al rango normal de 90 días (media ±
+    0,5 DE; configurable) y frente a una referencia de 180 días que detecta si el rango
+    corto cayó en un período atípico (reference_shift), FC en reposo con la misma lógica, VFC
     normalizada por la FC (ln rMSSD / RR), coeficiente de variación de 7 días y la
     correlación VFC–RR (saturación parasimpática). Devuelve un patrón (estable, fatiga
     acumulada, estrés grande, saturación o fatiga, VFC anormalmente alta, inestable...)
@@ -4961,22 +4973,30 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
     Args:
         date: día a evaluar 'YYYY-MM-DD' (por defecto hoy).
         include_days: añade las últimas 14 noches (rMSSD y FC en reposo).
+        reference_days: días del rango normal, de 42 a 180 (por defecto 90).
 
     Returns:
         dict: {"date", "pattern", "meaning", "intensity_today", "advice", "hrv",
                "resting_hr", "normalized_hrv", "cv", "saturation_check", "garmin",
-               "ask_the_runner", "data_quality", "references", "disclaimer"}.
+               "reference", "reference_shift", "ask_the_runner", "data_quality", "references",
+               "disclaimer"}.
     """
     try:
         d1 = _iso(date) if date else _iso(_today())
-        d0 = d1 - timedelta(days=HRV_RANGE_DAYS + HRV_BASE_DAYS - 2)
+        try:
+            ref_days = int(reference_days)
+        except (TypeError, ValueError):
+            raise ValueError("reference_days debe ser un número de días entre 42 y 180.")
+        if not HRV_RANGE_MIN_DAYS <= ref_days <= HRV_RANGE_MAX_DAYS:
+            raise ValueError("reference_days debe estar entre 42 y 180.")
+        d0 = d1 - timedelta(days=max(ref_days, HRV_LONG_DAYS) + HRV_BASE_DAYS - 2)
         ln, hr, raw = _hrv_inputs(d0, d1)
         rr = {d: 60.0 / v for d, v in hr.items()}                     # RR medio en s
         ratio = {d: ln[d] / rr[d] for d in ln if d in rr}
 
         # --- VFC: línea base de 7 días frente al rango de 60
         base_vals = _window(ln, d1, HRV_BASE_DAYS)
-        range_vals = _window(ln, d1, HRV_RANGE_DAYS)
+        range_vals = _window(ln, d1, ref_days)
         band = _band(range_vals) if len(range_vals) >= HRV_MIN_RANGE else None
         base = sum(base_vals) / len(base_vals) if len(base_vals) >= HRV_MIN_WEEK else None
         h_status = _where(base, band)
@@ -4988,7 +5008,8 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
 
         hrv_out: dict[str, Any] = {
             "baseline_7d_ms": ms(base), "baseline_7d_ln": round(base, 2) if base else None,
-            "nights_in_7d": len(base_vals), "nights_in_60d": len(range_vals),
+            "nights_in_7d": len(base_vals), "nights_in_reference": len(range_vals),
+            "reference_days": ref_days,
             "normal_range_ms": [ms(band["low"]), ms(band["high"])] if band else None,
             "normal_range_ln": [round(band["low"], 2), round(band["high"], 2)] if band else None,
             "status": h_status,
@@ -5012,8 +5033,8 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
                 "mañana, quita la intensidad.")
 
         # --- FC en reposo
-        hr_band = _band(_window(hr, d1, HRV_RANGE_DAYS)) \
-            if len(_window(hr, d1, HRV_RANGE_DAYS)) >= HRV_MIN_RANGE else None
+        hr_band = _band(_window(hr, d1, ref_days)) \
+            if len(_window(hr, d1, ref_days)) >= HRV_MIN_RANGE else None
         hr_week = _window(hr, d1, HRV_BASE_DAYS)
         hr_base = sum(hr_week) / len(hr_week) if len(hr_week) >= HRV_MIN_WEEK else None
         r_status = _where(hr_base, hr_band)
@@ -5023,8 +5044,8 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
                    "status": r_status, "today": hr.get(d1.isoformat())}
 
         # --- VFC normalizada (ln rMSSD / RR en s)
-        rb = _band(_window(ratio, d1, HRV_RANGE_DAYS)) \
-            if len(_window(ratio, d1, HRV_RANGE_DAYS)) >= HRV_MIN_RANGE else None
+        rb = _band(_window(ratio, d1, ref_days)) \
+            if len(_window(ratio, d1, ref_days)) >= HRV_MIN_RANGE else None
         rw = _window(ratio, d1, HRV_BASE_DAYS)
         rbase = sum(rw) / len(rw) if len(rw) >= HRV_MIN_WEEK else None
         ratio_status = _where(rbase, rb)
@@ -5044,7 +5065,7 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
 
         cv_now = cv_at(d1)
         cv_hist = [c for c in (cv_at(d1 - timedelta(days=k))
-                               for k in range(HRV_BASE_DAYS, HRV_RANGE_DAYS)) if c is not None]
+                               for k in range(HRV_BASE_DAYS, ref_days)) if c is not None]
         cv_band = _band(cv_hist, HRV_CV_SD) if len(cv_hist) >= HRV_MIN_RANGE else None
         cv_status = ({"below": "low", "above": "high", "within": "within"}
                      .get(_where(cv_now, cv_band)))
@@ -5055,6 +5076,64 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
                   "note": "Variación día a día de la VFC. Sin umbral consensuado: se compara "
                           "con tus propios valores (± 1 DE)."}
 
+        # --- Referencia de largo plazo (180 días) y desplazamiento de la referencia
+        def lt_band(series: dict) -> Optional[dict]:
+            vals = _window(series, d1, HRV_LONG_DAYS)
+            return _band(vals) if len(vals) >= 2 * HRV_MIN_RANGE else None
+
+        lt_h, lt_r, lt_q = lt_band(ln), lt_band(hr), lt_band(ratio)
+
+        def shifted(short: Optional[dict], long_: Optional[dict], status: Optional[str],
+                    value: Optional[float]) -> bool:
+            if not short or not long_:
+                return False
+            if abs(short["mean"] - long_["mean"]) > HRV_SHIFT_SD * long_["sd"]:
+                return True
+            lt_status = _where(value, long_)
+            return status is not None and lt_status is not None and status != lt_status
+
+        shift = {"hrv": shifted(band, lt_h, h_status, base),
+                 "resting_hr": shifted(hr_band, lt_r, r_status, hr_base),
+                 "normalized_hrv": shifted(rb, lt_q, ratio_status, rbase)}
+        reference_shift = any(shift.values())
+
+        def below_both(status: Optional[str], value: Optional[float],
+                       long_: Optional[dict]) -> Optional[str]:
+            # Con la referencia desplazada, "below" solo cuenta si también lo es a 180 días.
+            if status == "below" and long_ is not None and _where(value, long_) != "below":
+                return "within"
+            return status
+
+        r_eff = below_both(r_status, hr_base, lt_r) if reference_shift else r_status
+        ratio_eff = below_both(ratio_status, rbase, lt_q) if reference_shift else ratio_status
+        if reference_shift and lt_r is not None and r_eff != "below" \
+                and hr_base is not None and hr_base > lt_r["low"]:
+            rhr_low_lt = False
+        else:
+            rhr_low_lt = True
+
+        def rnd(x, k=1):
+            return round(x, k) if x is not None else None
+
+        reference_out: dict[str, Any] = {
+            "days": ref_days, "long_term_days": HRV_LONG_DAYS,
+            "hrv_mean_ms": ms(band["mean"]) if band else None,
+            "hrv_long_term_mean_ms": ms(lt_h["mean"]) if lt_h else None,
+            "hrv_vs_long_term": _where(base, lt_h),
+            "resting_hr_mean": rnd(hr_band["mean"]) if hr_band else None,
+            "resting_hr_long_term_mean": rnd(lt_r["mean"]) if lt_r else None,
+            "resting_hr_long_term_range": [rnd(lt_r["low"]), rnd(lt_r["high"])] if lt_r else None,
+            "resting_hr_vs_long_term": _where(hr_base, lt_r),
+            "normalized_hrv_vs_long_term": _where(rbase, lt_q),
+            "shifted": shift,
+        }
+        if reference_shift:
+            reference_out["note"] = (
+                f"La ventana de referencia ({ref_days} días) incluye un período atípico frente a "
+                f"tus {HRV_LONG_DAYS} días: interpreta 'below/above' con cautela. Una FC en "
+                "reposo o una VFC normalizada por debajo del rango corto solo se tienen en "
+                "cuenta si también lo están frente a los 180 días.")
+
         # --- Correlación ln rMSSD–RR (saturación)
         def corr(days: int) -> Optional[float]:
             ds = [d for d in _days(d1 - timedelta(days=days - 1), d1) if d in ln and d in rr]
@@ -5064,9 +5143,9 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
             return round(r, 2) if r is not None else None
 
         r14, r42 = corr(14), corr(42)
-        rhr_low_side = bool(hr_base and hr_band and hr_base <= hr_band["mean"])
+        rhr_low_side = bool(hr_base and hr_band and hr_base <= hr_band["mean"]) and rhr_low_lt
         weak = [x for x in (r14, r42) if x is not None]
-        sat = (h_status == "below" and rhr_low_side and ratio_status == "below"
+        sat = (h_status == "below" and rhr_low_side and ratio_eff == "below"
                and bool(weak) and min(weak) < HRV_SAT_R)
         sat_out = {"corr_ln_rmssd_rr_2wk": r14, "corr_ln_rmssd_rr_6wk": r42,
                    "plausible": sat,
@@ -5075,8 +5154,7 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
 
         far = bool(band and base is not None
                    and base > band["mean"] + HRV_FAR_SD * band["sd"])
-        pat = _hrv_pattern(h_status, r_status, ratio_status, cv_status, sat, rhr_low_side,
-                           far)
+        pat = _hrv_pattern(h_status, r_eff, ratio_eff, cv_status, sat, rhr_low_side, far)
         last = raw.get(d1.isoformat()) or {}
         out: dict[str, Any] = {
             "date": d1.isoformat(),
@@ -5084,6 +5162,7 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False) 
             "intensity_today": pat["intensity"], "advice": pat["advice"],
             "hrv": hrv_out, "resting_hr": rhr_out, "normalized_hrv": norm_out, "cv": cv_out,
             "saturation_check": sat_out,
+            "reference": reference_out, "reference_shift": reference_shift,
             "garmin": {"hrv_status": last.get("status"),
                        "balanced_range_ms": [last.get("balanced_low"),
                                              last.get("balanced_upper")]
