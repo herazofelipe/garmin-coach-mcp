@@ -275,3 +275,19 @@ def test_hrv_above_short_range_but_normal_long_term_is_not_high(m, fake_garmin):
     assert r["hrv"]["status"] == "above" and r["reference"]["hrv_vs_long_term"] != "above"
     assert r["reference_shift"] is True
     assert r["pattern"] in ("estable", "inestable")
+
+
+def test_dynamics_reports_garmin_performance_condition(m, fake_garmin):
+    rows = []
+    for k in range(0, 3600, 10):
+        pc = None if k < 600 else (103 if k < 1800 else 101 if k < 3000 else 98)  # 100 + value
+        rows.append({"metrics": [140, 3.0, k, pc]})
+    details = {"metricDescriptors": [
+        {"key": "directHeartRate", "metricsIndex": 0}, {"key": "directSpeed", "metricsIndex": 1},
+        {"key": "sumElapsedDuration", "metricsIndex": 2},
+        {"key": "directPerformanceCondition", "metricsIndex": 3}],
+        "activityDetailMetrics": rows}
+    fake_garmin({"get_activity_details": details, "get_activity_typed_splits": {"splits": []}})
+    pc = m.garmin_get_activity_dynamics("1")["performance_condition"]
+    assert (pc["first"], pc["end"], pc["change"]) == (3, -2, -5)
+    assert pc["first_at_min"] == 10.0

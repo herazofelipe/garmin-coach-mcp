@@ -2029,6 +2029,47 @@ def _extract_series(details: dict):
     return hr, speed, power, t, t_abs, used
 
 
+def _performance_condition(details: dict, t: Optional[list]) -> Optional[dict]:
+    """Condición de rendimiento de Garmin en la sesión: aprox. % de desviación en tiempo
+    real frente a tu VO2max de base (-20 a +20), visible tras los primeros 6-20 min.
+    Resume el primer valor (cómo llegaste ese día), el último y el cambio entre ambos
+    (cuánto aguantó la forma durante la sesión)."""
+    descs = details.get("metricDescriptors") or []
+    rows = details.get("activityDetailMetrics") or []
+    i = next((d.get("metricsIndex") for d in descs
+              if "performancecondition" in (d.get("key") or "").lower()), None)
+    if i is None:
+        return None
+    vals = []
+    for k, r in enumerate(rows):
+        m = r.get("metrics") or []
+        v = m[i] if i < len(m) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            sec = t[k] if t and k < len(t) and t[k] is not None else None
+            vals.append((sec, float(v)))
+    if not vals:
+        return None
+    # Algunas respuestas guardan 100 + valor (p. ej. 103 = +3).
+    if all(70 <= v <= 130 for _, v in vals):
+        vals = [(s, v - 100) for s, v in vals]
+    vals = [(s, v) for s, v in vals if -30 <= v <= 30]
+    if not vals:
+        return None
+    first_s, first = vals[0]
+    last_s, last = vals[-1]
+    nums = [v for _, v in vals]
+    return {
+        "first": round(first), "first_at_min": round(first_s / 60, 1) if first_s is not None else None,
+        "end": round(last), "end_at_min": round(last_s / 60, 1) if last_s is not None else None,
+        "change": round(last - first), "min": round(min(nums)), "max": round(max(nums)),
+        "note": ("Condición de rendimiento de Garmin: aprox. % frente a tu VO2max de base "
+                 "(-20 a +20), desde los primeros 6-20 min. 'first' es cómo llegaste ese día; "
+                 "'change' (final menos primero) es cuánto se sostuvo: en un largo, una caída "
+                 "grande es fatiga o falta de resistencia. En cinta, con calor o tras cambiar de "
+                 "altitud el valor absoluto es menos fiable: compárala con sesiones parecidas."),
+    }
+
+
 def _decoupling(output, hr):
     pairs = [(o, h) for o, h in zip(output or [], hr or []) if o not in (None, 0) and h]
     if len(pairs) < 20:
@@ -2129,12 +2170,15 @@ def garmin_get_activity_dynamics(activity_id: str) -> dict:
     Returns:
         dict: {"activity_id", "samples_used", "aerobic_decoupling_pa_hr_pct",
                "aerobic_decoupling_pw_hr_pct", "cardiac_drift_bpm",
-               "hr_recovery_60s_bpm", "hr_first_half_avg", "hr_second_half_avg"}.
+               "hr_recovery_60s_bpm", "hr_first_half_avg", "hr_second_half_avg",
+               "performance_condition": {"first", "end", "change", "min", "max"} de la
+               condición de rendimiento de Garmin, o null si el reloj no la registró}.
     """
     aid = str(activity_id)
     try:
         details = _call("get_activity_details", aid, 2000, 0)
         hr, speed, power, t, t_abs, keys = _extract_series(details)
+        pc = _performance_condition(details, t)
         if not hr or not any(h for h in hr):
             return {"activity_id": aid,
                     "error": "No se encontró serie de FC en los detalles de la actividad.",
@@ -2183,6 +2227,7 @@ def garmin_get_activity_dynamics(activity_id: str) -> dict:
             "hrr_note": hrr_note,
             "hr_first_half_avg": round(sum(hs[:half]) / half) if half else None,
             "hr_second_half_avg": round(sum(hs[half:]) / (len(hs) - half)) if half else None,
+            "performance_condition": pc,
             "series_keys": keys,
             "reference": "decoupling <5% buen acople; >5-10% deriva/fatiga",
         }

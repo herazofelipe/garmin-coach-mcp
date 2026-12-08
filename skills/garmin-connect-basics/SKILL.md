@@ -17,6 +17,13 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 - `garmin_get_activity_dynamics` gives Pa:HR / Pw:HR decoupling, cardiac drift and 60 s HR
   recovery, computed on the active block only. Decoupling is only meaningful for continuous
   steady runs; for intervals, say it is not interpretable.
+- `garmin_get_activity_analysis` also returns `stats` (everything Garmin Connect shows under
+  Statistics) and, per lap and block, cadence, stride, ground contact time and its left/right
+  balance, vertical oscillation and ratio. Read them on the active blocks: they change with
+  pace. Balance: 50/50 is ideal; beyond about 50.7 % on one side is a mild asymmetry.
+- `garmin_get_activity_dynamics` also returns Garmin's performance condition: the first value
+  (after 6-20 min) is how the runner arrived that day; the change to the end shows how well
+  form held. It is a Garmin estimate tied to VO2max: compare only similar sessions.
 - Hot, humid conditions raise HR at the same pace: check the weather before calling a high HR
   a fitness drop.
 
@@ -27,6 +34,8 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 - Decide on the 7-day HRV baseline against the runner's own normal range, never on one night
   or on population values. HRV mainly holds back: a high value is not a green light.
 - How the runner feels overrides the data. Ask about it only before quality sessions.
+- If `garmin_hrv_analysis` returns `reference_shift: true`, the 90-day range sits on atypical
+  weeks: read its 180-day `reference` too, and do not call a low resting HR alone fatigue.
 
 ## Trends
 

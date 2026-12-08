@@ -65,8 +65,8 @@ bundle includes the two skills for $8 instead of $10.
 
 | Group | Tools |
 |---|---|
-| Activities | list, by date, last, full analysis (summary, laps, workout blocks, zones in minutes, optional weather; compact, ~5-10 KB), compare, progress summary, personal records |
-| Derived metrics | aerobic decoupling Pa:HR / Pw:HR on the active block, cardiac drift, HR recovery, HR curve |
+| Activities | list, by date, last, full analysis (summary, laps, workout blocks, zones in minutes, every Garmin Connect statistic in `stats` including left/right ground contact balance, optional weather; compact), compare, progress summary, personal records |
+| Derived metrics | aerobic decoupling Pa:HR / Pw:HR on the active block, cardiac drift, HR recovery, Garmin performance condition (first value and change to the end), HR curve |
 | HRV analysis | `garmin_hrv_analysis`: 7-day HRV baseline against your 90-day normal range (checked against 180 days), resting HR, HR-normalized HRV, day-to-day variation and a parasympathetic-saturation check, with a pattern and today's intensity |
 | Daily physiology | morning check, HRV (+detail), sleep, stress, Body Battery events, daily summary, altitude vitals, body composition, hydration |
 | Cycle & skin temperature | nightly skin-temperature deviation with biphasic shift detection, Garmin menstrual-cycle day/phase, `garmin_cycle_insights` (phase, ovulation and fertile-window estimates, evidence-based training considerations) |
