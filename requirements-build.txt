@@ -4,7 +4,7 @@
 #
 #    pip-compile --allow-unsafe --generate-hashes --output-file=requirements-build.txt --strip-extras requirements-build.in
 #
-garmin-fit-sdk==21.222.0 \
-    --hash=sha256:377d422e00051348102bd3c3600685d7ea1b8f4a8ce0daf52e68e6531db2c5a4 \
-    --hash=sha256:759ee182ce966b397acc7043b8c472865f236c98b4d73640a000530f506c61b6
+garmin-fit-sdk==21.223.0 \
+    --hash=sha256:0470c2a3b48e8863a5fdfae0799b61b5ee56c2aacfaf998390b952cadd766f40 \
+    --hash=sha256:b954fe9fd535aeed13097e0a6e1a719caadd8d897fd4b175e4f84b45869f9c71
     # via -r requirements-build.in
