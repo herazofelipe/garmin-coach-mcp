@@ -291,3 +291,41 @@ def test_dynamics_reports_garmin_performance_condition(m, fake_garmin):
     pc = m.garmin_get_activity_dynamics("1")["performance_condition"]
     assert (pc["first"], pc["end"], pc["change"]) == (3, -2, -5)
     assert pc["first_at_min"] == 10.0
+
+
+def _break_backend(fake_garmin, recent_load):
+    hrv_fn, hr_fn, _ = SCENARIOS["estres"]
+    acts = []
+    for k in range(56):
+        d = END - timedelta(days=k)
+        if k % 2 == 0:
+            acts.append({"activityId": k, "activityType": {"typeKey": "running"},
+                         "startTimeLocal": f"{d.isoformat()} 06:00:00", "distance": 10000,
+                         "activityTrainingLoad": recent_load if k < 14 else 100})
+    fake_garmin({
+        "get_hrv_data_range": lambda a, b: {"hrvSummaries": [
+            {"calendarDate": d.isoformat(), "lastNightAvg": round(hrv_fn(d))} for d in _days(a, b)]},
+        "get_rhr_daily": lambda a, b: [{"calendarDate": d.isoformat(), "value": round(hr_fn(d))}
+                                       for d in _days(a, b)],
+        "get_hrv_data": {}, "get_rhr_day": {},
+        "get_activities_by_date": lambda a, b, t=None: acts,
+    })
+
+
+def test_hrv_after_training_break_reads_as_detraining(m, fake_garmin):
+    """Same rule as the dashboard and the skill: low HRV / high resting HR after two weeks at
+    under half the usual load is detraining, not a stressor."""
+    _break_backend(fake_garmin, recent_load=20)
+    r = m.garmin_hrv_analysis(END.isoformat())
+    assert r["pattern"] == "estres_grande"
+    assert r["training_break"]["active"] and r["training_break"]["applies"]
+    assert r["training_break"]["ratio"] == 0.2
+    assert r["intensity_today"] == "retoma progresiva"
+
+
+def test_hrv_without_break_keeps_stress_reading(m, fake_garmin):
+    _break_backend(fake_garmin, recent_load=100)
+    r = m.garmin_hrv_analysis(END.isoformat())
+    assert r["pattern"] == "estres_grande"
+    assert r["training_break"]["active"] is False
+    assert r["intensity_today"] == "solo suave o descanso"

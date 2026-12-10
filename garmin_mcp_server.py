@@ -4809,6 +4809,11 @@ HRV_SWC_SD = 0.5          # ancho del rango: media ± 0,5 DE
 HRV_CV_SD = 1.0           # CV "alto" o "bajo": ± 1 DE de sus propios valores (sin consenso)
 HRV_SAT_R = 0.2           # correlación ln rMSSD–RR por debajo de esto: posible saturación
 HRV_FAR_SD = 1.0          # por encima de media + 1 DE: VFC anormalmente alta (no solo alta)
+# Pausa de entrenamiento: carga de los últimos 14 días frente a los 42 anteriores (por semana).
+# Por debajo de la mitad, VFC baja o FC en reposo alta es desentrenamiento (volumen
+# plasmático; Buchheit 2009/2011, Pereira 2016), no un estrés: se retoma progresivo.
+BREAK_RECENT_DAYS, BREAK_PREV_DAYS, BREAK_RATIO = 14, 42, 0.5
+BREAK_PATTERNS = {"estres_grande", "fatiga_acumulada", "fc_reposo_alta"}
 HRV_DISCLAIMER = (
     "Indicadores de entrenamiento, no un dispositivo médico. La VFC nocturna de muñeca "
     "tiene error frente al ECG: usa la tendencia frente a tu propio rango, no el valor "
@@ -4832,6 +4837,10 @@ HRV_REFERENCES = [
     "Bulte KR et al. Int J Sports Physiol Perform 2025;20:918-24. "
     "doi:10.1123/ijspp.2024-0362",
     "Alfonso C et al. Sci Rep 2025;15:34023. doi:10.1038/s41598-025-13540-z",
+    "Buchheit M et al. Eur J Appl Physiol 2009;105:471-81. doi:10.1007/s00421-008-0925-1",
+    "Buchheit M et al. Scand J Med Sci Sports 2011;21:e477-85. "
+    "doi:10.1111/j.1600-0838.2011.01378.x",
+    "Pereira LA et al. J Sports Med Phys Fitness 2016;56:1583-91. PMID 26986993",
     "Dial MB et al. Physiol Rep 2025;13:e70527. doi:10.14814/phy2.70527",
     "Altini M. HRV4Training (hrv4training.substack.com): rango normal, VFC normalizada, CV",
 ]
@@ -4886,6 +4895,38 @@ def _hrv_inputs(d0: _date, d1: _date) -> tuple[dict, dict, dict]:
     hr = {d: float(r["resting_hr"]) for d, r in rhr.items()
           if isinstance(r.get("resting_hr"), (int, float)) and 25 <= r["resting_hr"] <= 120}
     return ln, hr, hrv
+
+
+def _training_break(d1: _date) -> Optional[dict]:
+    """Carga semanal reciente frente a la habitual, con la carga de Garmin de cada
+    actividad (o los km de carrera si no hay carga). None si no hay historial."""
+    start = d1 - timedelta(days=BREAK_RECENT_DAYS + BREAK_PREV_DAYS - 1)
+    items = _call("get_activities_by_date", start.isoformat(), d1.isoformat(), None)
+    items = items if isinstance(items, list) else []
+    rows = []
+    for a in items:
+        day = str(a.get("startTimeLocal") or "")[:10]
+        if not day:
+            continue
+        typ = str((a.get("activityType") or {}).get("typeKey") or "")
+        rows.append((day, a.get("activityTrainingLoad"), "running" in typ,
+                     (a.get("distance") or 0) / 1000.0))
+    use_load = any(isinstance(load, (int, float)) for _, load, _, _ in rows)
+    cut = (d1 - timedelta(days=BREAK_RECENT_DAYS)).isoformat()
+
+    def val(load, run, km):
+        return (load or 0) if use_load else (km if run else 0)
+
+    recent = sum(val(*r[1:]) for r in rows if r[0] > cut) / (BREAK_RECENT_DAYS / 7)
+    prev = sum(val(*r[1:]) for r in rows if r[0] <= cut) / (BREAK_PREV_DAYS / 7)
+    if prev <= 0:
+        return None
+    ratio = recent / prev
+    return {"unit": "carga" if use_load else "km", "weekly_recent": round(recent),
+            "weekly_previous": round(prev), "ratio": round(ratio, 2),
+            "active": ratio < BREAK_RATIO,
+            "rule": "Últimos 14 días frente a los 42 anteriores, por semana; pausa si es "
+                    "menos de la mitad."}
 
 
 def _hrv_pattern(h: Optional[str], r: Optional[str], ratio: Optional[str],
@@ -5008,7 +5049,9 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
     normalizada por la FC (ln rMSSD / RR), coeficiente de variación de 7 días y la
     correlación VFC–RR (saturación parasimpática). Devuelve un patrón (estable, fatiga
     acumulada, estrés grande, saturación o fatiga, VFC anormalmente alta, inestable...)
-    con la intensidad recomendada para hoy.
+    con la intensidad recomendada para hoy. Si vienes de una pausa de entrenamiento (2
+    semanas con menos de la mitad de tu carga habitual), la VFC baja o la FC en reposo alta
+    se leen como desentrenamiento y la indicación pasa a retoma progresiva (training_break).
 
     Reglas: decide por la línea base, no por una noche suelta; la VFC sirve sobre todo
     para frenar (una VFC alta no es luz verde); si las sensaciones contradicen los datos,
@@ -5022,7 +5065,8 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
 
     Returns:
         dict: {"date", "pattern", "meaning", "intensity_today", "advice", "hrv",
-               "resting_hr", "normalized_hrv", "cv", "saturation_check", "garmin",
+               "resting_hr", "normalized_hrv", "cv", "saturation_check", "training_break",
+               "garmin",
                "reference", "reference_shift", "ask_the_runner", "data_quality", "references",
                "disclaimer"}.
     """
@@ -5208,13 +5252,32 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
                    and base > band["mean"] + HRV_FAR_SD * band["sd"])
         far = far and h_eff == "above"
         pat = _hrv_pattern(h_eff, r_eff, ratio_eff, cv_status, sat, rhr_low_side, far)
+        try:
+            brk = _training_break(d1)
+        except Exception:  # noqa: BLE001
+            brk = None
+        if brk and brk["active"] and pat["pattern"] in BREAK_PATTERNS:
+            brk["applies"] = True
+            pat = {**pat,
+                   "meaning": "Vienes de una pausa de entrenamiento (2 semanas con menos de la "
+                              "mitad de tu carga habitual): VFC baja o FC en reposo alta es lo "
+                              "esperable por desentrenamiento (menos volumen plasmático), no un "
+                              "estrés. Sin la pausa se leería así: " + pat["meaning"],
+                   "intensity": "retoma progresiva",
+                   "advice": "Si te sientes bien y sin síntomas, no hace falta más descanso: "
+                             "retoma de a poco (ninguna carrera más de 10 % más larga que la "
+                             "más larga de los últimos 30 días). Con fiebre, síntomas o "
+                             "malestar, descanso. El patrón suele ceder en 2-4 semanas de "
+                             "entrenamiento constante."}
+        elif brk:
+            brk["applies"] = False
         last = raw.get(d1.isoformat()) or {}
         out: dict[str, Any] = {
             "date": d1.isoformat(),
             "pattern": pat["pattern"], "meaning": pat["meaning"],
             "intensity_today": pat["intensity"], "advice": pat["advice"],
             "hrv": hrv_out, "resting_hr": rhr_out, "normalized_hrv": norm_out, "cv": cv_out,
-            "saturation_check": sat_out,
+            "saturation_check": sat_out, "training_break": brk,
             "reference": reference_out, "reference_shift": reference_shift,
             "garmin": {"hrv_status": last.get("status"),
                        "balanced_range_ms": [last.get("balanced_low"),

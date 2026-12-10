@@ -36,6 +36,9 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 - How the runner feels overrides the data. Ask about it only before quality sessions.
 - If `garmin_hrv_analysis` returns `reference_shift: true`, the 90-day range sits on atypical
   weeks: read its 180-day `reference` too, and do not call a low resting HR alone fatigue.
+- If it returns `training_break.applies: true`, the runner trained much less for 2 weeks: low
+  HRV or high resting HR is detraining, and `intensity_today` is "retoma progresiva" (restart
+  progressively; rest only with symptoms).
 
 ## Trends
 
