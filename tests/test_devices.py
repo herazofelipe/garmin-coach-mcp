@@ -186,12 +186,16 @@ def test_primary_training_apply(m, fake_garmin):
 
 
 # ---- sleep schedule ------------------------------------------------------------ #
-def _sleep_backend(fake_garmin, profile=PROFILE):
+def _sleep_backend(fake_garmin, profile=PROFILE, ignore_windows=False):
     state = {"profile": {**profile, "userSleep": dict(profile.get("userSleep") or {})}
              if "userSleep" in profile else dict(profile)}
 
     def update(settings):
-        state["profile"]["userSleep"] = settings["userSleep"]
+        # like garminconnect.update_user_settings: top-level keys overlaid on the profile
+        for k, v in settings.items():
+            if k == "userSleepWindows" and ignore_windows:
+                continue
+            state["profile"][k] = v
 
     calls = fake_garmin({"get_user_profile": lambda: state["profile"],
                          "update_user_settings": update})
@@ -349,21 +353,50 @@ def test_per_day_windows_equal_to_general_are_not_reported_as_different(m, fake_
     same = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:00", "wake": "05:30"})
     assert same["up_to_date"] and "aviso" not in same
     prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
-    assert "igual al general" in prev["aviso"] and not _writes(calls)
+    assert len(prev["day_changes"]) == 7 and prev["proposed"]["general"] is True
+    assert not _writes(calls)
 
 
-def test_per_day_windows_that_differ_are_listed(m, fake_garmin):
+def test_days_with_their_own_schedule_are_changed_and_read_back(m, fake_garmin):
     profile = {**PROFILE, "userSleepWindows": _windows({"SATURDAY": (82800, 25200)})}
-    calls, _ = _sleep_backend(fake_garmin, profile)
-    prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
-    assert "SATURDAY 23:00–07:00" in prev["aviso"]
+    calls, state = _sleep_backend(fake_garmin, profile)
+    # the general already matches, the days do not: not up to date
     same = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:00", "wake": "05:30"})
-    assert same["up_to_date"] and "SATURDAY 23:00–07:00" in same["mensaje"]
-    assert prev["current"]["per_day"]["differ_from_general"] == [
-        {"day": "SATURDAY", "bedtime": "23:00", "wake": "07:00"}]
-    r = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00", "apply": True},
+    assert not same.get("up_to_date") and same["day_changes"] == [
+        {"day": "SATURDAY", "from": "23:00–07:00", "to": "22:00–05:30"}]
+    assert same["proposed"]["general"] is False and not _writes(calls)
+    r = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "08:00", "apply": True},
               elicitation_handler=_yes)
-    assert r["applied"] is True and "SATURDAY" in r["mensaje"]
+    assert r["applied"] is True
+    wins = state["profile"]["userSleepWindows"]
+    assert all(w["startSleepTimeSecondsFromMidnight"] == 81000 and
+               w["endSleepTimeSecondsFromMidnight"] == 28800 for w in wins)   # DAILY too
+    assert len(wins) == 8 and state["profile"]["userSleep"]["wakeTime"] == 28800
+    assert state["profile"]["userData"] == PROFILE["userData"]
+
+
+def test_only_the_chosen_days_change(m, fake_garmin):
+    profile = {**PROFILE, "userSleepWindows": _windows({})}
+    calls, state = _sleep_backend(fake_garmin, profile)
+    r = _tool(m, "garmin_set_sleep_schedule",
+              {"bedtime": "23:00", "wake": "08:00", "days": ["fin de semana"], "apply": True},
+              elicitation_handler=_yes)
+    assert r["applied"] is True and r["proposed"]["general"] is False
+    by_day = {w["sleepWindowFrequency"]: w["endSleepTimeSecondsFromMidnight"]
+              for w in state["profile"]["userSleepWindows"]}
+    assert by_day["SATURDAY"] == by_day["SUNDAY"] == 28800
+    assert by_day["MONDAY"] == by_day["DAILY"] == 19800
+    assert state["profile"]["userSleep"]["wakeTime"] == 19800          # general untouched
+    assert "error" in _tool(m, "garmin_set_sleep_schedule",
+                            {"bedtime": "23:00", "wake": "08:00", "days": ["funday"]})
+
+
+def test_days_garmin_did_not_save_are_reported(m, fake_garmin):
+    profile = {**PROFILE, "userSleepWindows": _windows({})}
+    calls, _ = _sleep_backend(fake_garmin, profile, ignore_windows=True)
+    r = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:00", "wake": "08:00", "apply": True},
+              elicitation_handler=_yes)
+    assert r["applied"] is False and "lunes 22:00–05:30" in r["mensaje"]
 
 
 def test_unknown_window_layout_is_said_not_guessed(m, fake_garmin):
@@ -371,4 +404,7 @@ def test_unknown_window_layout_is_said_not_guessed(m, fake_garmin):
     calls, _ = _sleep_backend(fake_garmin, profile)
     prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
     assert prev["current"]["per_day"]["differ_from_general"] is None
-    assert "no pude leer" in prev["aviso"] and not _writes(calls)
+    assert "No pude leer" in prev["aviso"] and not _writes(calls)
+    sub = _tool(m, "garmin_set_sleep_schedule",
+                {"bedtime": "22:30", "wake": "05:00", "days": ["lunes"]})
+    assert "error" in sub and not _writes(calls)

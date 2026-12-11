@@ -1081,6 +1081,20 @@
    "bedtime": {
     "type": "string"
    },
+   "days": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
    "wake": {
     "type": "string"
    }

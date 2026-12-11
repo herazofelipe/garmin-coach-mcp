@@ -3499,14 +3499,12 @@ def _sleep_windows(wins: list) -> Optional[list]:
     for w in wins:
         if not isinstance(w, dict):
             return None
-        day = next((v for k, v in w.items() if isinstance(v, str)
-                    and ("frequency" in k.lower() or "day" in k.lower())), None)
-        start = next((v for k, v in w.items() if "start" in k.lower() and _hm(v)), None)
-        end = next((v for k, v in w.items() if "end" in k.lower() and _hm(v)), None)
-        if day is None or start is None or end is None:
+        keys = _window_keys(w)
+        if keys is None:
             return None
-        if day.upper() in _WEEKDAYS:
-            out.append({"day": day.upper(), "bedtime": _hm(start), "wake": _hm(end)})
+        day = str(w[keys[0]]).upper()
+        if day in _WEEKDAYS:
+            out.append({"day": day, "bedtime": _hm(w[keys[1]]), "wake": _hm(w[keys[2]])})
     return out
 
 
@@ -4005,22 +4003,86 @@ def _hhmm(value: str) -> int:
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60
 
 
+_DIA = dict(zip(_WEEKDAYS, ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+                            "domingo")))
+_DAY_ALIASES = {
+    **{d.lower(): (d,) for d in _WEEKDAYS}, **{v: (k,) for k, v in _DIA.items()},
+    "miercoles": ("WEDNESDAY",), "sabado": ("SATURDAY",),
+    "all": _WEEKDAYS, "todos": _WEEKDAYS, "todos los días": _WEEKDAYS,
+    "weekdays": _WEEKDAYS[:5], "entre semana": _WEEKDAYS[:5],
+    "weekend": _WEEKDAYS[5:], "fin de semana": _WEEKDAYS[5:],
+}
+
+
+def _parse_days(days: Optional[list]) -> tuple:
+    """Días pedidos (nombres en inglés o español, 'entre semana', 'fin de semana', 'todos')
+    en el orden de la semana. None o vacío = todos."""
+    if not days:
+        return _WEEKDAYS
+    chosen: set = set()
+    for d in days:
+        key = str(d).strip().lower()
+        if key not in _DAY_ALIASES:
+            raise ValueError(f"Día no reconocido: {d!r}. Usa lunes…domingo, 'entre semana', "
+                             "'fin de semana' o 'todos'.")
+        chosen.update(_DAY_ALIASES[key])
+    return tuple(d for d in _WEEKDAYS if d in chosen)
+
+
+def _window_keys(w: dict) -> Optional[tuple]:
+    """(clave del día, clave de inicio, clave de fin) de una ventana de userSleepWindows."""
+    day = next((k for k, v in w.items() if isinstance(v, str)
+                and ("frequency" in k.lower() or "day" in k.lower())), None)
+    start = next((k for k, v in w.items() if "start" in k.lower() and _hm(v)), None)
+    end = next((k for k, v in w.items() if "end" in k.lower() and _hm(v)), None)
+    return (day, start, end) if day and start and end else None
+
+
+def _new_windows(wins: Any, days: tuple, s: int, w: int, all_days: bool) -> Optional[list]:
+    """Copia de userSleepWindows con la hora cambiada en los días pedidos (y en la ventana
+    diaria si se cambian todos); las demás claves de cada ventana se conservan. None si el
+    formato no se reconoce."""
+    if not isinstance(wins, list) or not wins:
+        return []
+    out = []
+    for win in wins:
+        keys = _window_keys(win) if isinstance(win, dict) else None
+        if keys is None:
+            return None
+        dk, sk, ek = keys
+        day = str(win[dk]).upper()
+        if day in days or (all_days and day not in _WEEKDAYS):
+            win = {**win, sk: s, ek: w}
+        out.append(win)
+    return out
+
+
+def _fmt_days(rows: list) -> str:
+    return ", ".join(f"{_DIA.get(d['day'], d['day'])} {d['bedtime']}–{d['wake']}" for d in rows)
+
+
 @mcp.tool(
     name="garmin_set_sleep_schedule",
     annotations={"title": "Cambiar horario de sueño", "readOnlyHint": False,
                  "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def garmin_set_sleep_schedule(bedtime: str, wake: str, ctx: Context,
+                                    days: Optional[list[str]] = None,
                                     apply: bool = False) -> Any:
     """Cambia el horario de sueño de la cuenta (hora de acostarse y de despertar, HH:MM en
     24 h). Garmin lo usa para el modo sueño y como ventana para detectar el sueño.
 
-    apply=false (por defecto) solo muestra el cambio; con el sí del usuario, llama de nuevo
-    con apply=true. Si la cuenta usa horarios distintos por día, solo cambia el general y lo
-    avisa.
+    Si la cuenta tiene horario por día (el que se aplica cada noche), cambia los días pedidos
+    en days (lunes…domingo, 'entre semana', 'fin de semana' o 'todos'; por defecto todos). El
+    horario general solo cambia cuando se cambian los 7 días.
+
+    apply=false (por defecto) solo muestra el cambio, día por día; con el sí del usuario,
+    llama de nuevo con los mismos argumentos y apply=true: escribe y vuelve a leer para
+    comprobar que Garmin lo guardó.
     """
     try:
         s, w = _hhmm(bedtime), _hhmm(wake)
+        sel = _parse_days(days)
         profile = await anyio.to_thread.run_sync(_call, "get_user_profile")
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -4029,52 +4091,81 @@ async def garmin_set_sleep_schedule(bedtime: str, wake: str, ctx: Context,
                                            for k in ("sleepTime", "wakeTime")):
         return {"error": "No reconocí el horario de sueño en tus ajustes de Garmin: cámbialo "
                          "en la app (Configuración > Usuario > Horario de sueño)."}
-    new_us = {**us, "sleepTime": s, "wakeTime": w}
-    for k in ("defaultSleepTime", "defaultWakeTime"):
-        if k in new_us:
-            new_us[k] = False
-    preview = {"current": _sleep_schedule(profile),
-               "proposed": {"bedtime": _hm(s), "wake": _hm(w)}}
-    per_day = (preview["current"] or {}).get("per_day")
-    if int(us["sleepTime"]) % 86400 == s and int(us["wakeTime"]) % 86400 == w:
-        differ = (per_day or {}).get("differ_from_general") or []
+    all_days = len(sel) == len(_WEEKDAYS)
+    wins = profile.get("userSleepWindows")
+    current = _sleep_schedule(profile) or {}
+    cur_days = _sleep_windows(wins) if isinstance(wins, list) and wins else []
+    if cur_days is None:
+        if not all_days:
+            return {"current": current, "error": "No reconocí el formato de tus horarios por "
+                    "día, así que no puedo cambiar días sueltos: hazlo en la app."}
+        new_wins = None
+    else:
+        new_wins = _new_windows(wins, sel, s, w, all_days)
+
+    new_us = dict(us)
+    if all_days:
+        new_us.update(sleepTime=s, wakeTime=w)
+        for k in ("defaultSleepTime", "defaultWakeTime"):
+            if k in new_us:
+                new_us[k] = False
+    target = {"bedtime": _hm(s), "wake": _hm(w)}
+    changes = [{"day": d["day"], "from": f"{d['bedtime']}–{d['wake']}",
+                "to": f"{target['bedtime']}–{target['wake']}"}
+               for d in (cur_days or []) if d["day"] in sel
+               and (d["bedtime"], d["wake"]) != (target["bedtime"], target["wake"])]
+    general_changes = all_days and (current.get("bedtime"), current.get("wake")) != \
+        (target["bedtime"], target["wake"])
+    preview: dict[str, Any] = {
+        "current": current,
+        "proposed": {**target, "days": [d.lower() for d in sel] if cur_days else None,
+                     "general": general_changes},
+        "day_changes": changes,
+    }
+    if cur_days is None:
+        preview["aviso"] = ("No pude leer tus horarios por día: esto cambia solo el general. "
+                            "Revisa en la app que los días lo sigan.")
+    elif not cur_days and not all_days:
+        preview["aviso"] = ("Tu cuenta no tiene horario por día: se cambia el general, que vale "
+                            "para todos los días.")
+        new_us.update(sleepTime=s, wakeTime=w)
+        general_changes = (current.get("bedtime"), current.get("wake")) != \
+            (target["bedtime"], target["wake"])
+        preview["proposed"]["general"] = general_changes
+    if not changes and not general_changes:
         return {**preview, "applied": False, "up_to_date": True,
-                "mensaje": "Ese ya es tu horario de sueño." if not differ else
-                "Ese ya es tu horario general, pero estos días tienen su propio horario, que es "
-                "el que se aplica ese día (esta herramienta no lo cambia; se cambia en la app): "
-                + ", ".join(f"{d['day']} {d['bedtime']}–{d['wake']}" for d in differ)}
-    if per_day:
-        differ = per_day["differ_from_general"]
-        if differ is None:
-            preview["aviso"] = ("Tu cuenta tiene horarios por día que no pude leer; esto cambia "
-                                "el horario general. Revisa en la app que los días lo sigan.")
-        elif differ:
-            preview["aviso"] = ("Estos días tienen horario propio, que es el que se aplica ese "
-                                "día, y esto no los cambia (se cambian en la app): " + ", ".join(
-                                    f"{d['day']} {d['bedtime']}–{d['wake']}" for d in differ))
-        else:
-            preview["aviso"] = ("Garmin guarda además el horario de cada día (hoy igual al "
-                                "general). Esto cambia el general; al aplicarlo, la relectura "
-                                "dice si los días lo siguieron.")
+                "mensaje": "Ese ya es tu horario de sueño para esos días."}
     if not apply:
         return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
 
     def do() -> dict:
-        _call("update_user_settings", {"userSleep": new_us})
-        back = _sleep_schedule(_call("get_user_profile")) or {}
-        ok = back.get("bedtime") == preview["proposed"]["bedtime"] \
-            and back.get("wake") == preview["proposed"]["wake"]
-        msg = ("Horario de sueño actualizado." if ok else
-               "Garmin respondió pero al volver a leer el horario no cambió.")
-        kept = ((back.get("per_day") or {}).get("differ_from_general") or []) if ok else []
-        if kept:
-            msg += (" Estos días siguen con su horario propio; cámbialos en la app: "
-                    + ", ".join(f"{d['day']} {d['bedtime']}–{d['wake']}" for d in kept))
+        payload: dict[str, Any] = {"userSleep": new_us}
+        if new_wins:
+            payload["userSleepWindows"] = new_wins
+        _call("update_user_settings", payload)
+        back_profile = _call("get_user_profile")
+        back = _sleep_schedule(back_profile) or {}
+        back_days = _sleep_windows(back_profile.get("userSleepWindows") or []) \
+            if isinstance(back_profile, dict) else None
+        missed = [d for d in (back_days or []) if d["day"] in {c["day"] for c in changes}
+                  and (d["bedtime"], d["wake"]) != (target["bedtime"], target["wake"])]
+        gen_ok = not general_changes or \
+            (back.get("bedtime"), back.get("wake")) == (target["bedtime"], target["wake"])
+        ok = gen_ok and not missed and (back_days is not None or not changes)
+        if ok:
+            msg = "Horario de sueño actualizado y comprobado al volver a leerlo."
+        elif missed:
+            msg = ("Garmin respondió pero estos días no cambiaron al volver a leerlos: "
+                   + _fmt_days(missed) + ". Cámbialos en la app.")
+        else:
+            msg = "Garmin respondió pero al volver a leer el horario no cambió."
         return {**preview, "applied": ok, "read_back": back, "mensaje": msg}
 
+    what = ("todos los días" if all_days else ", ".join(_DIA[d] for d in sel))
     return await _confirmed_change(
-        ctx, f"¿Cambiar tu horario de sueño en Garmin a {bedtime.strip()}–{wake.strip()}?",
-        f"sleep:{s}:{w}", do)
+        ctx, f"¿Cambiar tu horario de sueño en Garmin a {target['bedtime']}–{target['wake']} "
+             f"({what})?",
+        f"sleep:{s}:{w}:{','.join(sel)}", do)
 
 
 # --------------------------------------------------------------------------- #
