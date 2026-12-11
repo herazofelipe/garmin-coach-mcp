@@ -357,6 +357,8 @@ def test_per_day_windows_that_differ_are_listed(m, fake_garmin):
     calls, _ = _sleep_backend(fake_garmin, profile)
     prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
     assert "SATURDAY 23:00–07:00" in prev["aviso"]
+    same = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:00", "wake": "05:30"})
+    assert same["up_to_date"] and "SATURDAY 23:00–07:00" in same["mensaje"]
     assert prev["current"]["per_day"]["differ_from_general"] == [
         {"day": "SATURDAY", "bedtime": "23:00", "wake": "07:00"}]
     r = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00", "apply": True},

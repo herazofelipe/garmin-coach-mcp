@@ -4035,18 +4035,22 @@ async def garmin_set_sleep_schedule(bedtime: str, wake: str, ctx: Context,
             new_us[k] = False
     preview = {"current": _sleep_schedule(profile),
                "proposed": {"bedtime": _hm(s), "wake": _hm(w)}}
-    if int(us["sleepTime"]) % 86400 == s and int(us["wakeTime"]) % 86400 == w:
-        return {**preview, "applied": False, "up_to_date": True,
-                "mensaje": "Ese ya es tu horario de sueño."}
     per_day = (preview["current"] or {}).get("per_day")
+    if int(us["sleepTime"]) % 86400 == s and int(us["wakeTime"]) % 86400 == w:
+        differ = (per_day or {}).get("differ_from_general") or []
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": "Ese ya es tu horario de sueño." if not differ else
+                "Ese ya es tu horario general, pero estos días tienen su propio horario, que es "
+                "el que se aplica ese día (esta herramienta no lo cambia; se cambia en la app): "
+                + ", ".join(f"{d['day']} {d['bedtime']}–{d['wake']}" for d in differ)}
     if per_day:
         differ = per_day["differ_from_general"]
         if differ is None:
             preview["aviso"] = ("Tu cuenta tiene horarios por día que no pude leer; esto cambia "
                                 "el horario general. Revisa en la app que los días lo sigan.")
         elif differ:
-            preview["aviso"] = ("Estos días tienen horario propio y esto no los cambia (se "
-                                "cambian en la app): " + ", ".join(
+            preview["aviso"] = ("Estos días tienen horario propio, que es el que se aplica ese "
+                                "día, y esto no los cambia (se cambian en la app): " + ", ".join(
                                     f"{d['day']} {d['bedtime']}–{d['wake']}" for d in differ))
         else:
             preview["aviso"] = ("Garmin guarda además el horario de cada día (hoy igual al "
