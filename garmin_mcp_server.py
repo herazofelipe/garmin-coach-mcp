@@ -193,6 +193,12 @@ mcp = FastMCP(
         "intensidad más que el volumen suave, y si las sensaciones del corredor contradicen "
         "los datos, mandan las sensaciones. Pregunta por las sensaciones solo antes de "
         "sesiones de calidad.\n\n"
+        "AJUSTES DE LA CUENTA: garmin_device_status muestra los dispositivos, cuál es el "
+        "principal y su última sincronización. Por defecto Garmin ajusta las zonas de FC solo: "
+        "no propongas cambiarlas salvo que el usuario lo pida o garmin_threshold_trend muestre "
+        "que no siguen al umbral vigente. garmin_set_hr_zones, garmin_set_primary_device "
+        "y garmin_set_sleep_schedule CAMBIAN la cuenta: llámalas primero sin apply para ver el "
+        "cambio, muéstraselo al usuario y aplica (apply=true) solo con su sí.\n\n"
         "PLANIFICACIÓN: antes de planificar pregunta si hay una carrera próxima. Si la hay, "
         "pide fecha, distancia, objetivo y terreno y arma el plan completo por fases hasta "
         "ella; si no, ajusta semana a semana. Prescribe la intensidad con las 5 zonas de "
@@ -240,7 +246,7 @@ def _client_can_elicit(ctx: Context) -> bool:
     return bool(caps is not None and getattr(caps, "elicitation", None) is not None)
 
 
-async def _confirm(ctx: Context, message: str, binding: str = ""):
+async def _confirm(ctx: Context, message: str, binding: str = "", title: str = "Borrar"):
     """Pide confirmación al usuario desde el servidor.
 
     Devuelve "si", "no", "sin_soporte" (el cliente no puede preguntar: la confirmación
@@ -267,12 +273,12 @@ async def _confirm(ctx: Context, message: str, binding: str = ""):
                         message=message,
                         requested_schema={
                             "type": "object",
-                            "properties": {"value": {"type": "boolean", "title": "Borrar",
+                            "properties": {"value": {"type": "boolean", "title": title,
                                                      "default": False}},
                             "required": ["value"]}))},
                 request_state=binding or None,
                 result_type="input_required")
-        res = await ctx.elicit(message, bool, response_title="Borrar")
+        res = await ctx.elicit(message, bool, response_title=title)
         return "si" if getattr(res, "data", None) is True else "no"
     except Exception:  # noqa: BLE001
         return "no"
@@ -397,7 +403,7 @@ def _call(method: str, *args, **kwargs) -> Any:
     global _client
     stale = _get_client()
     try:
-        return getattr(stale, method)(*args, **kwargs)
+        return _resolve(stale, method)(*args, **kwargs)
     except GarminConnectAuthenticationError:
         with _lock:
             # Solo el primer hilo que ve el fallo vuelve a iniciar sesión; los demás
@@ -405,7 +411,15 @@ def _call(method: str, *args, **kwargs) -> Any:
             if _client is stale or _client is None:
                 _client = _login(force_credentials=True)
             fresh = _client
-        return getattr(fresh, method)(*args, **kwargs)
+        return _resolve(fresh, method)(*args, **kwargs)
+
+
+def _resolve(obj: Any, method: str):
+    """Método del cliente por nombre; admite 'client.put' para peticiones que la librería
+    no envuelve todavía."""
+    for part in method.split("."):
+        obj = getattr(obj, part)
+    return obj
 
 
 _SCRUB = (
@@ -2370,6 +2384,7 @@ def garmin_get_training_calibration(date: Optional[str] = None) -> dict:
     Returns:
         dict: {"date", "lactate_threshold", "vo2max", "training_status",
                "race_predictions", "hr_zones" (las 5 zonas de FC de Garmin),
+               "zones_check" (si las zonas configuradas siguen al umbral vigente),
                "readiness_today", "cycle_context" (solo si la
                usuaria registra su ciclo: fase y consideraciones de entrenamiento)}.
     """
@@ -2408,6 +2423,7 @@ def garmin_get_training_calibration(date: Optional[str] = None) -> dict:
                and (z["to_bpm"] is None or lthr <= z["to_bpm"])]
         if hit:
             out["hr_zones"]["threshold_hr_zone"] = hit[0]
+    _sub("zones_check", lambda: _zones_check(lthr))
     _sub("readiness_today", _readiness)
 
     def _cycle_ctx():
@@ -3378,6 +3394,565 @@ def garmin_search_exercises(texto: str, category: Optional[str] = None, limit: i
     hits = sorted(n for n in pool if all(tok in n for tok in q.split("_") if tok))
     return {"resultados": [{"exercise": n, "category": _ALL_NAMES[n]} for n in hits[:limit]],
             "total": len(hits)}
+
+
+# --------------------------------------------------------------------------- #
+# Herramientas — dispositivos y ajustes de la cuenta
+# --------------------------------------------------------------------------- #
+# Garmin no publica una API para esto: se usan las peticiones de la web de Garmin Connect que
+# la librería garminconnect envuelve y probó contra una cuenta real (zonas de FC, dispositivo
+# de entrenamiento principal, ajustes de usuario) y la del wearable principal que documenta
+# (PUT .../device-info/{id}/primary-activity-tracker). Cada cambio sigue el mismo camino: se
+# lee el valor actual, se muestra el cambio sin aplicarlo, se aplica solo con apply=True y el
+# sí del usuario (el servidor pregunta si el cliente lo permite) y se vuelve a leer para
+# comprobarlo. El cambio llega al reloj o a la banda en su próxima sincronización.
+
+_ZONE_KEYS = [f"zone{i}Floor" for i in range(1, 6)]
+_ZONE_METHODS = ("LACTATE_THRESHOLD", "HR_MAX", "HR_RESERVE")
+_APPLY_NOTE = ("No se aplicó nada. Muéstrale el cambio al usuario y, con su sí, llama de "
+               "nuevo con los mismos argumentos y apply=true.")
+
+
+def _ts(value: Any) -> Optional[datetime]:
+    """Marca de tiempo de Garmin (ms epoch o texto ISO, en GMT) a datetime con zona."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 1e11:
+        return datetime.fromtimestamp(value / 1000, timezone.utc)
+    if isinstance(value, str) and len(value) >= 16 and value[:4].isdigit():
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00").split(".")[0])
+        except ValueError:
+            return None
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _last_sync(*records: Any) -> Optional[datetime]:
+    """La marca más reciente entre los campos de subida o sincronización de los registros."""
+    best = None
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for k, v in rec.items():
+            if isinstance(k, str) and re.search(r"upload|sync", k, re.I):
+                t = _ts(v)
+                if t and (best is None or t > best):
+                    best = t
+    return best
+
+
+def _primary_ids(*sources: Any) -> dict:
+    """Ids del wearable principal y del dispositivo de entrenamiento principal, buscando las
+    marcas de Garmin en sus respuestas (primaryWearableDevice, primaryActivityTracker...,
+    primaryTrainingDevice o un objeto bajo la clave PrimaryTrainingDevice)."""
+    out: dict[str, Any] = {"wearable": None, "training": None}
+
+    def walk(o: Any, parent: str = "") -> None:
+        if isinstance(o, dict):
+            did = o.get("deviceId")
+            if did is not None:
+                for k, v in o.items():
+                    kl = k.lower()
+                    if v is True and "primary" in kl:
+                        if "training" in kl and out["training"] is None:
+                            out["training"] = did
+                        elif ("wearable" in kl or "activitytracker" in kl) and out["wearable"] is None:
+                            out["wearable"] = did
+                if parent.lower() == "primarytrainingdevice" and out["training"] is None:
+                    out["training"] = did
+            for k, v in o.items():
+                walk(v, k)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x, parent)
+
+    for src in sources:
+        walk(src)
+    return out
+
+
+def _dev_name(d: dict) -> Optional[str]:
+    return d.get("displayName") or d.get("productDisplayName") or d.get("deviceName")
+
+
+def _dev_list() -> list[dict]:
+    devs = _call("get_devices") or []
+    return [d for d in devs if isinstance(d, dict) and d.get("deviceId") is not None]
+
+
+def _sleep_schedule(profile: Any) -> Optional[dict]:
+    us = profile.get("userSleep") if isinstance(profile, dict) else None
+    if not isinstance(us, dict):
+        return None
+
+    def hm(sec: Any) -> Optional[str]:
+        if isinstance(sec, (int, float)) and not isinstance(sec, bool):
+            sec = int(sec) % 86400
+            return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}"
+        return None
+
+    out = {"bedtime": hm(us.get("sleepTime")), "wake": hm(us.get("wakeTime"))}
+    wins = profile.get("userSleepWindows")
+    if isinstance(wins, list) and wins:
+        out["per_day_windows"] = len(wins)
+    return out
+
+
+def _device_status() -> dict:
+    out: dict[str, Any] = {"_notes": {}}
+
+    def sub(key: str, fn):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            out["_notes"][key] = f"{type(e).__name__}: {_scrub(e)}"
+            return None
+
+    devices = sub("devices", _dev_list) or []
+    prim = sub("primary", lambda: _call("get_primary_training_device"))
+    ids = _primary_ids(prim, devices)
+    now = datetime.now(timezone.utc)
+    rows = []
+    for d in devices:
+        did = d["deviceId"]
+        reg = sub(f"device_{did}", lambda did=did: _call("get_user_device", did))
+        t = _last_sync(d, reg)
+        rows.append({
+            "device_id": str(did), "name": _dev_name(d), "model": d.get("productDisplayName"),
+            "firmware": d.get("softwareVersion") or d.get("currentFirmwareVersion")
+            or d.get("firmwareVersion"),
+            "primary_wearable": str(did) == str(ids["wearable"]),
+            "primary_training": str(did) == str(ids["training"]),
+            "last_sync_utc": t.isoformat(timespec="minutes") if t else None,
+            "hours_since_sync": round((now - t).total_seconds() / 3600, 1) if t else None,
+        })
+    rows.sort(key=lambda r: (not r["primary_wearable"], not r["primary_training"], r["name"] or ""))
+    lu = sub("last_used", lambda: _call("get_device_last_used"))
+    lt = _last_sync(lu) if isinstance(lu, dict) else None
+    out.update({
+        "primary_wearable": next((r["name"] for r in rows if r["primary_wearable"]), None),
+        "primary_training_device": next((r["name"] for r in rows if r["primary_training"]), None),
+        "devices": rows,
+        "last_synced": {"name": lu.get("lastUsedDeviceName"),
+                        "at_utc": lt.isoformat(timespec="minutes") if lt else None,
+                        "hours_ago": round((now - lt).total_seconds() / 3600, 1) if lt else None}
+        if isinstance(lu, dict) else None,
+        "sleep_schedule": _sleep_schedule(sub("sleep_schedule", lambda: _call("get_user_profile"))),
+        "note": "El wearable principal da sueño, VFC, FC en reposo, pasos y estrés; el de "
+                "entrenamiento, la carga y el estado de entrenamiento. Los cambios hechos aquí "
+                "llegan a cada dispositivo en su próxima sincronización.",
+    })
+    if not out["_notes"]:
+        out.pop("_notes")
+    return out
+
+
+@mcp.tool(
+    name="garmin_device_status",
+    annotations={"title": "Dispositivos y sincronización", "readOnlyHint": True,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+def garmin_device_status() -> dict:
+    """Dispositivos de la cuenta: cuál es el wearable principal (sueño, VFC, FC en reposo,
+    pasos, estrés) y cuál el de entrenamiento principal, firmware, última sincronización de
+    cada uno (hora UTC y horas transcurridas) y el horario de sueño configurado. Úsalo cuando
+    falten los datos de anoche, para decir qué dispositivo no ha sincronizado. Solo lectura.
+
+    Returns:
+        dict: {"primary_wearable", "primary_training_device", "devices": [{"device_id",
+               "name", "model", "firmware", "primary_wearable", "primary_training",
+               "last_sync_utc", "hours_since_sync"}], "last_synced", "sleep_schedule"}.
+    """
+    try:
+        return _device_status()
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+async def _confirmed_change(ctx: Context, message: str, binding: str, do) -> Any:
+    answer = await _confirm(ctx, message, binding, title="Aplicar")
+    if isinstance(answer, mcp_types.InputRequiredResult):
+        return answer
+    if answer == "no":
+        return {"applied": False, "cancelado": True,
+                "mensaje": "El usuario no confirmó en el aviso del servidor; no se cambió nada."}
+    try:
+        out = await anyio.to_thread.run_sync(do)
+    except Exception as e:  # noqa: BLE001
+        return {"applied": False, **_err(e)}
+    out["confirmacion"] = "usuario" if answer == "si" else "chat"
+    return out
+
+
+# ---- Zonas de FC ----------------------------------------------------------- #
+def _zone_entry(zones: Any, sport: str) -> Optional[dict]:
+    for z in zones or []:
+        if isinstance(z, dict) and str(z.get("sport", "")).upper() == sport:
+            return z
+    return None
+
+
+def _zone_view(z: dict) -> dict:
+    return {"method": z.get("trainingMethod"), "max_hr": z.get("maxHeartRateUsed"),
+            "resting_hr": z.get("restingHeartRateUsed"),
+            "threshold_hr": z.get("lactateThresholdHeartRateUsed"),
+            "zone_floors": [z.get(k) for k in _ZONE_KEYS]}
+
+
+def _num(v: Any) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+
+
+def _zone_proposal(cur: dict, zone_floors: Optional[list], threshold_hr: Optional[int],
+                   max_hr: Optional[int], resting_hr: Optional[int]) -> tuple[dict, str]:
+    """Zonas nuevas a partir de las actuales. Con zone_floors se usan tal cual. Si no, se
+    conservan los porcentajes que el usuario ya tiene y se mueve el ancla de su método: el
+    umbral (por defecto el umbral vigente medido por Garmin), la FC máxima o la de reserva."""
+    new = dict(cur)
+    method = str(cur.get("trainingMethod") or "").upper()
+    floors = [_num(cur.get(k)) for k in _ZONE_KEYS]
+    if zone_floors is not None:
+        basis = "zonas indicadas"
+        new_floors = [int(round(float(x))) for x in zone_floors]
+        for key, val in (("lactateThresholdHeartRateUsed", threshold_hr),
+                         ("maxHeartRateUsed", max_hr), ("restingHeartRateUsed", resting_hr)):
+            if val is not None:
+                new[key] = int(val)
+    elif method == "LACTATE_THRESHOLD":
+        old = _num(cur.get("lactateThresholdHeartRateUsed"))
+        if threshold_hr is None:
+            lt = _lt_compact()
+            threshold_hr = lt.get("threshold_hr_bpm")
+            basis = f"umbral vigente medido por Garmin ({lt.get('measured_on') or 'sin fecha'})"
+        else:
+            basis = "umbral indicado"
+        if not _num(threshold_hr) or not old or None in floors:
+            raise ValueError("No hay umbral de lactato vigente o tus zonas no traen el umbral "
+                             "usado: indica zone_floors.")
+        new_floors = [int(round(f * float(threshold_hr) / old)) for f in floors]
+        new["lactateThresholdHeartRateUsed"] = int(threshold_hr)
+    elif method in ("HR_MAX", "HR_RESERVE"):
+        old_max, old_rest = _num(cur.get("maxHeartRateUsed")), _num(cur.get("restingHeartRateUsed"))
+        mx = _num(max_hr) or old_max
+        rest = _num(resting_hr) or old_rest
+        if max_hr is None and resting_hr is None:
+            raise ValueError(f"Tus zonas van por {method}: indica max_hr"
+                             + (" o resting_hr" if method == "HR_RESERVE" else "")
+                             + ", o zone_floors.")
+        if not old_max or None in floors or (method == "HR_RESERVE" and not (old_rest and rest)):
+            raise ValueError("Tus zonas no traen la FC usada para calcularlas: indica zone_floors.")
+        if method == "HR_MAX":
+            new_floors = [int(round(f * mx / old_max)) for f in floors]
+        else:
+            new_floors = [int(round(rest + (f - old_rest) / (old_max - old_rest) * (mx - rest)))
+                          for f in floors]
+            new["restingHeartRateUsed"] = int(rest)
+        new["maxHeartRateUsed"] = int(mx)
+        basis = "FC indicada, con los mismos porcentajes"
+    else:
+        raise ValueError(f"Método de zonas no reconocido ({method or 'vacío'}): indica zone_floors.")
+    if len(new_floors) != 5 or any(not 40 <= f <= 230 for f in new_floors) \
+            or any(b <= a for a, b in zip(new_floors, new_floors[1:])):
+        raise ValueError("Las zonas deben ser 5 límites inferiores crecientes entre 40 y 230 lpm.")
+    top = _num(new.get("maxHeartRateUsed"))
+    if top and new_floors[-1] >= top:
+        raise ValueError("El inicio de Z5 tiene que quedar por debajo de la FC máxima.")
+    for k, f in zip(_ZONE_KEYS, new_floors):
+        new[k] = f
+    return new, basis
+
+
+def _zones_and_entry(sport: str) -> tuple[list, dict]:
+    zones = _call("get_heart_rate_zones") or []
+    zones = zones if isinstance(zones, list) else [zones]
+    cur = _zone_entry(zones, sport)
+    if cur is None:
+        found = sorted({str(z.get("sport")) for z in zones if isinstance(z, dict)})
+        raise ValueError(f"No hay zonas para {sport}. Deportes con zonas: "
+                         f"{', '.join(found) or 'ninguno'}.")
+    return zones, cur
+
+
+@mcp.tool(
+    name="garmin_set_hr_zones",
+    annotations={"title": "Actualizar zonas de FC", "readOnlyHint": False,
+                 "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+)
+async def garmin_set_hr_zones(ctx: Context, sport: str = "RUNNING",
+                              zone_floors: Optional[list[int]] = None,
+                              threshold_hr: Optional[int] = None,
+                              max_hr: Optional[int] = None,
+                              resting_hr: Optional[int] = None,
+                              apply: bool = False) -> Any:
+    """Actualiza las 5 zonas de FC de un deporte en Garmin Connect (las del reloj).
+
+    Por defecto Garmin ajusta las zonas solo cuando detecta un umbral nuevo: usa esta
+    herramienta solo si el usuario pide cambiarlas o garmin_threshold_trend muestra que
+    Garmin no las movió y el usuario quiere igualarlas.
+
+    Sin argumentos: si las zonas van por umbral de lactato, las mueve al umbral VIGENTE que
+    midió Garmin conservando los porcentajes del usuario (dice si ya están al día). Con
+    threshold_hr, max_hr o resting_hr mueve el ancla del método actual; con zone_floors (5
+    límites inferiores en lpm, Z1 a Z5) usa esos valores tal cual.
+
+    apply=false (por defecto) solo muestra el cambio. Enséñaselo al usuario y, con su sí,
+    llama de nuevo con los mismos argumentos y apply=true: el servidor le pide confirmación
+    si el cliente lo permite, escribe y vuelve a leer para comprobarlo.
+
+    Args:
+        sport: RUNNING (por defecto), DEFAULT, CYCLING u otro deporte con zonas propias.
+    """
+    sport = (sport or "RUNNING").strip().upper()
+    try:
+        zones, cur = await anyio.to_thread.run_sync(_zones_and_entry, sport)
+        new, basis = await anyio.to_thread.run_sync(
+            _zone_proposal, cur, zone_floors, threshold_hr, max_hr, resting_hr)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    before, after = _zone_view(cur), _zone_view(new)
+    preview = {"sport": sport, "basis": basis, "current": before, "proposed": after}
+    if before == after:
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": "Tus zonas ya coinciden con lo propuesto: no hay nada que cambiar."}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+    fl = after["zone_floors"]
+    msg = (f"¿Cambiar tus zonas de FC de {sport} en Garmin Connect?\n"
+           f"Ahora: {', '.join(f'Z{i + 1} desde {f}' for i, f in enumerate(before['zone_floors']))}\n"
+           f"Nuevas: {', '.join(f'Z{i + 1} desde {f}' for i, f in enumerate(fl))}")
+    binding = "zones:" + sport + ":" + ",".join(map(str, fl)) + f":{after['threshold_hr']}:" \
+              f"{after['max_hr']}:{after['resting_hr']}"
+
+    def do() -> dict:
+        _call("update_heart_rate_zones", [new])
+        _, back = _zones_and_entry(sport)
+        ok = [back.get(k) for k in _ZONE_KEYS] == fl
+        return {**preview, "applied": ok, "read_back": _zone_view(back),
+                "mensaje": "Zonas actualizadas; llegan al reloj en la próxima sincronización."
+                if ok else "Garmin respondió pero al volver a leer las zonas no cambiaron."}
+
+    return await _confirmed_change(ctx, msg, binding, do)
+
+
+# ---- Umbral y zonas: tendencia y chequeo ------------------------------------ #
+def _zones_check(threshold_hr: Any) -> dict:
+    """¿Las zonas de carrera configuradas en Garmin siguen al umbral vigente? Por defecto
+    Garmin las mueve solo cuando detecta un umbral nuevo; esto solo avisa si no lo hizo."""
+    zones = _call("get_heart_rate_zones") or []
+    zones = zones if isinstance(zones, list) else [zones]
+    z = _zone_entry(zones, "RUNNING") or _zone_entry(zones, "DEFAULT")
+    if z is None:
+        return {"in_sync": None, "note": "Garmin no devolvió zonas de carrera."}
+    method = str(z.get("trainingMethod") or "").upper()
+    used = z.get("lactateThresholdHeartRateUsed")
+    out = {"sport": z.get("sport"), "method": method, "threshold_hr_used": used,
+           "current_threshold_hr": threshold_hr,
+           "zone_floors": [z.get(k) for k in _ZONE_KEYS]}
+    if method != "LACTATE_THRESHOLD":
+        out.update(in_sync=None, note=f"Tus zonas van por {method or 'otro método'}: Garmin no las "
+                                      "mueve con el umbral.")
+    elif not isinstance(threshold_hr, (int, float)) or not isinstance(used, (int, float)):
+        out.update(in_sync=None, note="Falta el umbral vigente o el usado por las zonas.")
+    else:
+        out["in_sync"] = abs(float(used) - float(threshold_hr)) < 1
+        out["note"] = ("Las zonas ya usan tu umbral vigente." if out["in_sync"] else
+                       f"Tus zonas usan {used} lpm y tu umbral vigente es {threshold_hr} lpm: "
+                       "Garmin no las movió (¿detección automática del umbral apagada?). "
+                       "garmin_set_hr_zones puede igualarlas si el usuario lo pide.")
+    return out
+
+
+def _stat_series(rows: Any) -> list[tuple[str, float]]:
+    """[(fecha, valor)] de una respuesta de biometric-service/stats, sin nulos ni repetidos."""
+    out: dict[str, float] = {}
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        d = str(r.get("from") or r.get("calendarDate") or r.get("date") or "")[:10]
+        v = r.get("value")
+        if len(d) == 10 and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            out[d] = float(v)
+    return sorted(out.items())
+
+
+def _change(series: list, days: int, end: _date) -> Optional[float]:
+    if not series:
+        return None
+    cut = (end - timedelta(days=days)).isoformat()
+    before = [v for d, v in series if d <= cut]
+    return round(series[-1][1] - before[-1], 1) if before else None
+
+
+@mcp.tool(
+    name="garmin_threshold_trend",
+    annotations={"title": "Tendencia del umbral y chequeo de zonas", "readOnlyHint": True,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+def garmin_threshold_trend(weeks: int = 12) -> dict:
+    """Tendencia semanal del umbral de lactato de carrera (FC y ritmo) y chequeo de si las
+    zonas de FC de Garmin siguen al umbral vigente. Para la revisión semanal y antes de
+    agendar entrenamientos: los objetivos se fijan con el umbral y las zonas vigentes.
+    Garmin ajusta las zonas solo; este chequeo solo avisa si no lo hizo.
+
+    Args:
+        weeks: semanas hacia atrás (4 a 52, por defecto 12).
+    """
+    try:
+        weeks = max(4, min(52, int(weeks)))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(weeks=weeks)
+        lt_now = _lt_compact()
+        raw = _call("get_lactate_threshold", latest=False, start_date=start.isoformat(),
+                    end_date=end.isoformat(), aggregation="weekly") or {}
+        hr = _stat_series(raw.get("heart_rate"))
+        sp = _stat_series(raw.get("speed"))
+        weekly = [{"week_of": d, "threshold_hr": int(round(v))} for d, v in hr]
+        pace = dict((d, _lthr_pace(v)) for d, v in sp)
+        for w in weekly:
+            w["threshold_pace_min_km"] = pace.get(w["week_of"])
+        out = {
+            "current": lt_now,
+            "weekly": weekly,
+            "change_hr_bpm": {"4_weeks": _change(hr, 28, end), "12_weeks": _change(hr, 84, end)},
+            "zones_check": None,
+            "note": "Una subida de la FC de umbral o un ritmo de umbral más rápido indican mejor "
+                    "forma; los objetivos de los entrenamientos se fijan con los valores "
+                    "vigentes. Por defecto Garmin ajusta las zonas solo.",
+        }
+        try:
+            out["zones_check"] = _zones_check(lt_now.get("threshold_hr_bpm"))
+        except Exception as e:  # noqa: BLE001
+            out["_notes"] = {"zones_check": f"{type(e).__name__}: {_scrub(e)}"}
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# ---- Dispositivo principal -------------------------------------------------- #
+def _set_primary(role: str, device_id: int) -> None:
+    if role == "training":
+        _call("set_primary_training_device", device_id)
+    else:
+        _call("client.put", "connectapi",
+              f"/device-service/deviceservice/device-info/{device_id}/primary-activity-tracker")
+
+
+@mcp.tool(
+    name="garmin_set_primary_device",
+    annotations={"title": "Cambiar dispositivo principal", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def garmin_set_primary_device(device_id: str, ctx: Context, role: str = "wearable",
+                                    apply: bool = False) -> Any:
+    """Elige el dispositivo principal de la cuenta.
+
+    role="wearable": wearable principal, la fuente de sueño, VFC, FC en reposo, pasos y
+    estrés. role="training": dispositivo de entrenamiento principal (carga y estado de
+    entrenamiento). Obtén device_id con garmin_device_status.
+
+    apply=false (por defecto) solo muestra el cambio; con el sí del usuario, llama de nuevo
+    con apply=true. Cambiar el wearable cambia de qué sensor salen la VFC y la FC en reposo:
+    eso puede mover los valores frente al rango propio (ver device_change en
+    garmin_hrv_analysis).
+    """
+    role = (role or "").strip().lower()
+    if role not in ("wearable", "training"):
+        return {"error": "role debe ser 'wearable' o 'training'."}
+    try:
+        devices = await anyio.to_thread.run_sync(_dev_list)
+        prim = await anyio.to_thread.run_sync(_call, "get_primary_training_device")
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    target = next((d for d in devices if str(d["deviceId"]) == str(device_id).strip()), None)
+    if target is None:
+        return {"error": "Ese device_id no está en tu cuenta.",
+                "devices": [{"device_id": str(d["deviceId"]), "name": _dev_name(d)}
+                            for d in devices]}
+    did = int(target["deviceId"])
+    cur_id = _primary_ids(prim, devices)[role]
+    cur = next((d for d in devices if str(d["deviceId"]) == str(cur_id)), {})
+    label = "wearable principal" if role == "wearable" else "dispositivo de entrenamiento principal"
+    preview = {"role": role, "current": _dev_name(cur) if cur else None,
+               "proposed": _dev_name(target), "device_id": str(did)}
+    if str(cur_id) == str(did):
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": f"{_dev_name(target)} ya es tu {label}."}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+
+    def do() -> dict:
+        _set_primary(role, did)
+        back = _primary_ids(_call("get_primary_training_device"), _dev_list())[role]
+        ok = str(back) == str(did)
+        return {**preview, "applied": ok,
+                "mensaje": f"{_dev_name(target)} es ahora tu {label}." if ok else
+                "Garmin respondió pero al volver a leer el principal no cambió."}
+
+    return await _confirmed_change(
+        ctx, f"¿Poner {_dev_name(target)} como {label} (ahora: {preview['current'] or '—'})?",
+        f"primary:{role}:{did}", do)
+
+
+# ---- Horario de sueño ------------------------------------------------------- #
+def _hhmm(value: str) -> int:
+    m = re.fullmatch(r"\s*([01]?\d|2[0-3]):([0-5]\d)\s*", value or "")
+    if not m:
+        raise ValueError(f"Hora no válida: {value!r}. Usa HH:MM (24 h).")
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60
+
+
+@mcp.tool(
+    name="garmin_set_sleep_schedule",
+    annotations={"title": "Cambiar horario de sueño", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def garmin_set_sleep_schedule(bedtime: str, wake: str, ctx: Context,
+                                    apply: bool = False) -> Any:
+    """Cambia el horario de sueño de la cuenta (hora de acostarse y de despertar, HH:MM en
+    24 h). Garmin lo usa para el modo sueño y como ventana para detectar el sueño.
+
+    apply=false (por defecto) solo muestra el cambio; con el sí del usuario, llama de nuevo
+    con apply=true. Si la cuenta usa horarios distintos por día, solo cambia el general y lo
+    avisa.
+    """
+    try:
+        s, w = _hhmm(bedtime), _hhmm(wake)
+        profile = await anyio.to_thread.run_sync(_call, "get_user_profile")
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    us = profile.get("userSleep") if isinstance(profile, dict) else None
+    if not isinstance(us, dict) or not all(isinstance(us.get(k), (int, float))
+                                           for k in ("sleepTime", "wakeTime")):
+        return {"error": "No reconocí el horario de sueño en tus ajustes de Garmin: cámbialo "
+                         "en la app (Configuración > Usuario > Horario de sueño)."}
+    new_us = {**us, "sleepTime": s, "wakeTime": w}
+    for k in ("defaultSleepTime", "defaultWakeTime"):
+        if k in new_us:
+            new_us[k] = False
+    preview = {"current": _sleep_schedule(profile),
+               "proposed": {"bedtime": bedtime.strip(), "wake": wake.strip()}}
+    if preview["current"] and preview["current"].get("per_day_windows"):
+        preview["aviso"] = ("Tu cuenta tiene horarios por día; esto cambia solo el horario "
+                            "general. Los de cada día se cambian en la app.")
+    if int(us["sleepTime"]) % 86400 == s and int(us["wakeTime"]) % 86400 == w:
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": "Ese ya es tu horario de sueño."}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+
+    def do() -> dict:
+        _call("update_user_settings", {"userSleep": new_us})
+        back = _sleep_schedule(_call("get_user_profile")) or {}
+        ok = back.get("bedtime") == preview["proposed"]["bedtime"].zfill(5) \
+            and back.get("wake") == preview["proposed"]["wake"].zfill(5)
+        return {**preview, "applied": ok, "read_back": back,
+                "mensaje": "Horario de sueño actualizado." if ok else
+                "Garmin respondió pero al volver a leer el horario no cambió."}
+
+    return await _confirmed_change(
+        ctx, f"¿Cambiar tu horario de sueño en Garmin a {bedtime.strip()}–{wake.strip()}?",
+        f"sleep:{s}:{w}", do)
 
 
 # --------------------------------------------------------------------------- #

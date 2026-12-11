@@ -204,6 +204,11 @@
   ],
   "type": "object"
  },
+ "garmin_device_status": {
+  "additionalProperties": false,
+  "properties": {},
+  "type": "object"
+ },
  "garmin_get_activities_by_date": {
   "additionalProperties": false,
   "properties": {
@@ -982,6 +987,119 @@
    "activity_id",
    "gear_uuid"
   ],
+  "type": "object"
+ },
+ "garmin_set_hr_zones": {
+  "additionalProperties": false,
+  "properties": {
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_hr": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "resting_hr": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "sport": {
+    "default": "RUNNING",
+    "description": "RUNNING (por defecto), DEFAULT, CYCLING u otro deporte con zonas propias.",
+    "type": "string"
+   },
+   "threshold_hr": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "zone_floors": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   }
+  },
+  "type": "object"
+ },
+ "garmin_set_primary_device": {
+  "additionalProperties": false,
+  "properties": {
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "device_id": {
+    "type": "string"
+   },
+   "role": {
+    "default": "wearable",
+    "type": "string"
+   }
+  },
+  "required": [
+   "device_id"
+  ],
+  "type": "object"
+ },
+ "garmin_set_sleep_schedule": {
+  "additionalProperties": false,
+  "properties": {
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "bedtime": {
+    "type": "string"
+   },
+   "wake": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "bedtime",
+   "wake"
+  ],
+  "type": "object"
+ },
+ "garmin_threshold_trend": {
+  "additionalProperties": false,
+  "properties": {
+   "weeks": {
+    "default": 12,
+    "description": "semanas hacia atrás (4 a 52, por defecto 12).",
+    "type": "integer"
+   }
+  },
   "type": "object"
  },
  "garmin_unschedule_workout": {

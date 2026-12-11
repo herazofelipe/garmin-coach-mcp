@@ -61,7 +61,7 @@ bundle includes the two skills for $8 instead of $10.
 `garmin_login_colab.ipynb` in Google Colab from your phone. Paste the printed value into
 `GARMIN_TOKENS` in Render. Treat it like a password.
 
-## Tools (45)
+## Tools (50)
 
 | Group | Tools |
 |---|---|
@@ -72,7 +72,8 @@ bundle includes the two skills for $8 instead of $10.
 | Cycle & skin temperature | nightly skin-temperature deviation with biphasic shift detection, Garmin menstrual-cycle day/phase, `garmin_cycle_insights` (phase, ovulation and fertile-window estimates, evidence-based training considerations) |
 | Trends | `garmin_get_trend` for HRV, sleep, resting HR, stress, VO2max, SpO2, respiration, skin temperature, Body Battery, intensity minutes, hill and endurance score, up to 3 years (long ranges are split into chunks and merged; daily up to 62 days, weekly up to 400, monthly beyond); readiness range up to 366 days |
 | Intraday | heart rate and stress for a time window |
-| Status | training status (load, ACWR, load balance, acclimation, race predictions), calibration (LTHR, threshold pace/power, VO2max, the runner's 5 Garmin HR zones) |
+| Status | training status (load, ACWR, load balance, acclimation, race predictions), calibration (LTHR, threshold pace/power, VO2max, the runner's 5 Garmin HR zones and whether they follow the current threshold), `garmin_threshold_trend` (weekly lactate threshold, change over 4 and 12 weeks, zones check) |
+| Devices & settings | `garmin_device_status` (primary wearable and training device, firmware, last sync of each, sleep schedule; read-only); `garmin_set_hr_zones`, `garmin_set_primary_device`, `garmin_set_sleep_schedule` (change the account: preview first, then `apply=true` with confirmation and read-back) |
 | Strength & swim | session detail, exercise search and validation |
 | Writing | create running/strength/swim workouts, inspect, delete, calendar, schedule/unschedule, gear, set activity gear |
 
@@ -106,6 +107,11 @@ contraceptive method.** Sexual-activity entries and free-text notes are never re
 that support MCP tasks (in-memory backend, no Redis); other clients get the normal response.
 Deleting workouts asks the user for confirmation from the server (MCP elicitation), listing the
 workout names; if the client can't show that prompt, the agent must confirm in the chat first.
+The settings tools work the same way: without `apply` they only show the change; with
+`apply=true` the server asks, writes and reads the value back. By default Garmin moves the HR
+zones itself when it detects a new threshold, so `garmin_set_hr_zones` is for when the user
+asks. They use the Garmin Connect web requests that the garminconnect library tested against a
+real account; a change reaches the watch or band at its next sync.
 
 **Skills over MCP.** The server also publishes a free skill, `garmin-connect-basics`
 (`skills/garmin-connect-basics/SKILL.md`, served as `skill://garmin-connect-basics/SKILL.md`), that

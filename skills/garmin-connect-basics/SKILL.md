@@ -55,12 +55,18 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - Before planning, ask whether a race is coming (date, distance, goal, terrain).
 - Before creating any workout, call `garmin_get_training_calibration` and set every target
   from the runner's current lactate threshold, VO2max and their 5 Garmin HR zones
-  (`hr_zones`), never from memory or age formulas.
+  (`hr_zones`), never from memory or age formulas. Garmin moves the zones itself when it
+  detects a new threshold; if `zones_check.in_sync` is false, say so, and change the zones
+  only if the user asks (`garmin_set_hr_zones`).
 - Workout names: 30 characters or fewer. Strength: find exact names with
   `garmin_search_exercises`; unilateral exercises need one step per side.
 - To move a session: `garmin_unschedule_workout` + `garmin_schedule_workout`, do not recreate
   it. To fix one: confirm with the user, delete the old one, create the new one.
 - **Always confirm with the user before deleting anything.** Never delete activities.
+- Settings tools (`garmin_set_hr_zones`, `garmin_set_primary_device`,
+  `garmin_set_sleep_schedule`): call without `apply` first, show the change, and apply only
+  after the user's yes. If last night's data is missing, `garmin_device_status` says which
+  device has not synced.
 
 ## Menstrual cycle
 
