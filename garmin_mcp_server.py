@@ -3481,21 +3481,49 @@ def _dev_list() -> list[dict]:
     return [d for d in devs if isinstance(d, dict) and d.get("deviceId") is not None]
 
 
+_WEEKDAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
+
+
+def _hm(sec: Any) -> Optional[str]:
+    if isinstance(sec, (int, float)) and not isinstance(sec, bool):
+        sec = int(sec) % 86400
+        return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}"
+    return None
+
+
+def _sleep_windows(wins: list) -> Optional[list]:
+    """Horarios por día de la semana [{day, bedtime, wake}] de userSleepWindows. Las ventanas
+    que no son de un día concreto (p. ej. la diaria) se ignoran. None si el formato no se
+    reconoce: entonces no se puede decir si algún día difiere del general."""
+    out = []
+    for w in wins:
+        if not isinstance(w, dict):
+            return None
+        day = next((v for k, v in w.items() if isinstance(v, str)
+                    and ("frequency" in k.lower() or "day" in k.lower())), None)
+        start = next((v for k, v in w.items() if "start" in k.lower() and _hm(v)), None)
+        end = next((v for k, v in w.items() if "end" in k.lower() and _hm(v)), None)
+        if day is None or start is None or end is None:
+            return None
+        if day.upper() in _WEEKDAYS:
+            out.append({"day": day.upper(), "bedtime": _hm(start), "wake": _hm(end)})
+    return out
+
+
 def _sleep_schedule(profile: Any) -> Optional[dict]:
     us = profile.get("userSleep") if isinstance(profile, dict) else None
     if not isinstance(us, dict):
         return None
-
-    def hm(sec: Any) -> Optional[str]:
-        if isinstance(sec, (int, float)) and not isinstance(sec, bool):
-            sec = int(sec) % 86400
-            return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}"
-        return None
-
-    out = {"bedtime": hm(us.get("sleepTime")), "wake": hm(us.get("wakeTime"))}
+    out: dict[str, Any] = {"bedtime": _hm(us.get("sleepTime")), "wake": _hm(us.get("wakeTime"))}
     wins = profile.get("userSleepWindows")
     if isinstance(wins, list) and wins:
-        out["per_day_windows"] = len(wins)
+        days = _sleep_windows(wins)
+        if days is None:
+            out["per_day"] = {"windows": len(wins), "differ_from_general": None,
+                              "note": "No reconocí el formato de los horarios por día."}
+        elif days:
+            out["per_day"] = {"days": len(days), "differ_from_general": [
+                d for d in days if (d["bedtime"], d["wake"]) != (out["bedtime"], out["wake"])]}
     return out
 
 
@@ -3777,38 +3805,82 @@ def _stat_series(rows: Any) -> list[tuple[str, float]]:
 
 
 _LT_LOOKBACK_WEEKS = 12   # semanas extra que se piden para tener la medición previa al periodo
+_LT_REFILL_DAYS = 8       # mismo valor a ≤ 8 días del punto anterior = relleno semanal, no medición
 
 
-def _measurements(series: list) -> list:
-    """Puntos donde el umbral cambia: Garmin puede repetir el último valor cada semana."""
+def _measurements(series: list, measured_on: Optional[str] = None,
+                  current: Any = None) -> list:
+    """Mediciones reales del umbral [(fecha, valor)].
+
+    Garmin devuelve un punto por semana en la que hubo medición; algunas cuentas además
+    repiten el último valor en las semanas siguientes. Un punto con el mismo valor que el
+    anterior y a ≤ 8 días de él es relleno; con el mismo valor pero más separado es una
+    medición nueva (Garmin volvió a detectar el mismo umbral). La fecha del umbral vigente
+    (measured_on) siempre cuenta como medición."""
     out: list = []
+    prev = None
     for d, v in series:
-        if not out or round(v) != round(out[-1][1]):
-            out.append((d, v))
+        if prev is not None and round(v) == round(prev[1]) and \
+                (_date.fromisoformat(d) - _date.fromisoformat(prev[0])).days <= _LT_REFILL_DAYS:
+            prev = (d, v)
+            continue
+        out.append((d, v))
+        prev = (d, v)
+    if measured_on and isinstance(current, (int, float)) and not isinstance(current, bool) \
+            and (not out or measured_on > out[-1][0]):
+        out.append((measured_on, float(current)))
     return out
 
 
-def _change(series: list, days: int, end: _date,
-            measured_on: Optional[str] = None) -> tuple[Optional[float], dict]:
+def _in_force(points: list, day: str) -> Optional[float]:
+    """Valor vigente en una fecha: el último punto en o antes de ella."""
+    v = None
+    for d, x in points:
+        if d > day:
+            break
+        v = x
+    return v
+
+
+def _change(ms: list, days: int, end: _date) -> tuple[Optional[float], dict]:
     """Cambio del umbral en el periodo: última medición menos la vigente al empezar el periodo
     (la última antes del corte o, si no hay, la primera dentro). Sin mediciones nuevas dentro
     del periodo no hay cambio que medir: None, no 0."""
     cut = (end - timedelta(days=days)).isoformat()
-    series = _measurements(series)
-    inside = [(d, v) for d, v in series if d > cut]
-    if not inside or (measured_on and measured_on <= cut):
+    inside = [(d, v) for d, v in ms if d > cut]
+    if not inside:
         return None, {"new_measurements": 0,
-                      "last_measured": measured_on or (series[-1][0] if series else None),
+                      "last_measured": ms[-1][0] if ms else None,
                       "note": "Sin mediciones nuevas del umbral en el periodo."}
-    before = [(d, v) for d, v in series if d <= cut]
+    before = [(d, v) for d, v in ms if d <= cut]
     base = before[-1] if before else inside[0]
-    last = series[-1]
+    last = ms[-1]
     if base == last:
         return None, {"new_measurements": len(inside), "last_measured": last[0],
                       "note": "Una sola medición en el periodo: no hay con qué comparar."}
-    return round(last[1] - base[1], 1), {"from": base[0], "from_value": round(base[1]),
-                                         "to": last[0], "to_value": round(last[1]),
-                                         "new_measurements": len(inside) - (0 if before else 1)}
+    return round(last[1] - base[1], 1), {
+        "from": base[0], "from_value": round(base[1]),
+        "from_is": "vigente al empezar el periodo" if before else "primera medición del periodo",
+        "to": last[0], "to_value": round(last[1]),
+        "new_measurements": len(inside) - (0 if before else 1)}
+
+
+def _weekly_table(ms: list, speed: list, start: _date, end: _date) -> list:
+    """Una fila por semana (lunes a domingo) desde la que contiene el inicio del periodo hasta
+    la actual: umbral vigente al cierre de la semana y fecha de medición si la hubo."""
+    rows = []
+    monday = start - timedelta(days=start.weekday())
+    while monday <= end:
+        close = min(monday + timedelta(days=6), end).isoformat()
+        hr = _in_force(ms, close)
+        sp = _in_force(speed, close)
+        measured = [d for d, _ in ms if monday.isoformat() <= d <= close]
+        rows.append({"week_of": monday.isoformat(),
+                     "threshold_hr": int(round(hr)) if hr is not None else None,
+                     "threshold_pace_min_km": _lthr_pace(sp) if sp is not None else None,
+                     "measured_on": measured[-1] if measured else None})
+        monday += timedelta(days=7)
+    return rows
 
 
 @mcp.tool(
@@ -3836,14 +3908,13 @@ def garmin_threshold_trend(weeks: int = 12) -> dict:
                     end_date=end.isoformat(), aggregation="weekly") or {}
         hr = _stat_series(raw.get("heart_rate"))
         sp = _stat_series(raw.get("speed"))
-        weekly = [{"week_of": d, "threshold_hr": int(round(v))} for d, v in hr
-                  if d >= start.isoformat()]
-        pace = dict((d, _lthr_pace(v)) for d, v in sp)
-        for w in weekly:
-            w["threshold_pace_min_km"] = pace.get(w["week_of"])
+        ms = _measurements(hr, lt_now.get("measured_on"), lt_now.get("threshold_hr_bpm"))
         out = {
             "current": lt_now,
-            "weekly": weekly,
+            "weekly": _weekly_table(ms, sp, start, end),
+            "weekly_note": "Una fila por semana (lunes a domingo): umbral vigente al cierre de "
+                           "la semana; measured_on es la fecha en que Garmin lo midió esa "
+                           "semana (vacío si no hubo medición). La semana actual va en curso.",
             "change_hr_bpm": {}, "change_detail": {},
             "zones_check": None,
             "note": "Una subida de la FC de umbral o un ritmo de umbral más rápido indican mejor "
@@ -3851,8 +3922,7 @@ def garmin_threshold_trend(weeks: int = 12) -> dict:
                     "vigentes. Por defecto Garmin ajusta las zonas solo.",
         }
         for label, days in (("4_weeks", 28), ("12_weeks", 84)):
-            out["change_hr_bpm"][label], out["change_detail"][label] = _change(
-                hr, days, end, lt_now.get("measured_on"))
+            out["change_hr_bpm"][label], out["change_detail"][label] = _change(ms, days, end)
         try:
             out["zones_check"] = _zones_check(lt_now.get("threshold_hr_bpm"))
         except Exception as e:  # noqa: BLE001
@@ -3964,24 +4034,39 @@ async def garmin_set_sleep_schedule(bedtime: str, wake: str, ctx: Context,
         if k in new_us:
             new_us[k] = False
     preview = {"current": _sleep_schedule(profile),
-               "proposed": {"bedtime": bedtime.strip(), "wake": wake.strip()}}
-    if preview["current"] and preview["current"].get("per_day_windows"):
-        preview["aviso"] = ("Tu cuenta tiene horarios por día; esto cambia solo el horario "
-                            "general. Los de cada día se cambian en la app.")
+               "proposed": {"bedtime": _hm(s), "wake": _hm(w)}}
     if int(us["sleepTime"]) % 86400 == s and int(us["wakeTime"]) % 86400 == w:
         return {**preview, "applied": False, "up_to_date": True,
                 "mensaje": "Ese ya es tu horario de sueño."}
+    per_day = (preview["current"] or {}).get("per_day")
+    if per_day:
+        differ = per_day["differ_from_general"]
+        if differ is None:
+            preview["aviso"] = ("Tu cuenta tiene horarios por día que no pude leer; esto cambia "
+                                "el horario general. Revisa en la app que los días lo sigan.")
+        elif differ:
+            preview["aviso"] = ("Estos días tienen horario propio y esto no los cambia (se "
+                                "cambian en la app): " + ", ".join(
+                                    f"{d['day']} {d['bedtime']}–{d['wake']}" for d in differ))
+        else:
+            preview["aviso"] = ("Garmin guarda además el horario de cada día (hoy igual al "
+                                "general). Esto cambia el general; al aplicarlo, la relectura "
+                                "dice si los días lo siguieron.")
     if not apply:
         return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
 
     def do() -> dict:
         _call("update_user_settings", {"userSleep": new_us})
         back = _sleep_schedule(_call("get_user_profile")) or {}
-        ok = back.get("bedtime") == preview["proposed"]["bedtime"].zfill(5) \
-            and back.get("wake") == preview["proposed"]["wake"].zfill(5)
-        return {**preview, "applied": ok, "read_back": back,
-                "mensaje": "Horario de sueño actualizado." if ok else
-                "Garmin respondió pero al volver a leer el horario no cambió."}
+        ok = back.get("bedtime") == preview["proposed"]["bedtime"] \
+            and back.get("wake") == preview["proposed"]["wake"]
+        msg = ("Horario de sueño actualizado." if ok else
+               "Garmin respondió pero al volver a leer el horario no cambió.")
+        kept = ((back.get("per_day") or {}).get("differ_from_general") or []) if ok else []
+        if kept:
+            msg += (" Estos días siguen con su horario propio; cámbialos en la app: "
+                    + ", ".join(f"{d['day']} {d['bedtime']}–{d['wake']}" for d in kept))
+        return {**preview, "applied": ok, "read_back": back, "mensaje": msg}
 
     return await _confirmed_change(
         ctx, f"¿Cambiar tu horario de sueño en Garmin a {bedtime.strip()}–{wake.strip()}?",

@@ -293,3 +293,80 @@ def test_12_week_change_without_a_value_exactly_at_the_start(m, fake_garmin):
     r = m.garmin_threshold_trend(12)
     assert r["change_hr_bpm"]["12_weeks"] == 7.0
     assert r["change_detail"]["12_weeks"]["from"] == rows[0]["from"]
+
+
+def test_sparse_measurements_keep_a_repeated_value_and_fill_every_week(m, fake_garmin):
+    """Real accounts: one point per week with a measurement, none in between. A new measurement
+    with the same value as the previous one still counts and is the end of the change."""
+    end = m_date_today()
+    d = [(end - timedelta(days=n)).isoformat() for n in (104, 83, 69, 62, 41)]
+    rows = [{"from": d[0], "value": 157}, {"from": d[1], "value": 157},
+            {"from": d[2], "value": 159}, {"from": d[3], "value": 157},
+            {"from": d[4], "value": 157}]
+    _lt_rows_backend(fake_garmin, rows, d[4])
+    r = m.garmin_threshold_trend(12)
+    det = r["change_detail"]["12_weeks"]
+    assert r["change_hr_bpm"]["12_weeks"] == 0.0
+    assert det["from"] == d[0] and det["to"] == d[4] and det["new_measurements"] == 4
+    assert r["change_hr_bpm"]["4_weeks"] is None
+    assert r["change_detail"]["4_weeks"]["last_measured"] == d[4]
+    weeks = r["weekly"]
+    start = end - timedelta(weeks=12)
+    assert weeks[0]["week_of"] == (start - timedelta(days=start.weekday())).isoformat()
+    assert weeks[-1]["week_of"] == (end - timedelta(days=end.weekday())).isoformat()
+    assert len(weeks) in (12, 13) and all(w["threshold_hr"] in (157, 159) for w in weeks)
+    assert sorted(w["measured_on"] for w in weeks if w["measured_on"]) == d[1:]
+
+
+def test_weekly_refill_of_the_same_value_is_not_a_new_measurement(m, fake_garmin):
+    end = m_date_today()
+    rows = [{"from": (end - timedelta(weeks=w)).isoformat(), "value": 157} for w in range(8, -1, -1)]
+    measured = rows[0]["from"]
+    _lt_rows_backend(fake_garmin, rows, measured)
+    r = m.garmin_threshold_trend(12)
+    assert r["change_detail"]["12_weeks"]["new_measurements"] == 1
+    assert [w["measured_on"] for w in r["weekly"] if w["measured_on"]] == [measured]
+
+
+# ---- per-day sleep windows ------------------------------------------------------ #
+def _windows(days):
+    wins = [{"sleepWindowFrequency": "DAILY", "startSleepTimeSecondsFromMidnight": 79200,
+             "endSleepTimeSecondsFromMidnight": 19800}]
+    for day in ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"):
+        start, wake = days.get(day, (79200, 19800))
+        wins.append({"sleepWindowFrequency": day, "startSleepTimeSecondsFromMidnight": start,
+                     "endSleepTimeSecondsFromMidnight": wake})
+    return wins
+
+
+def test_per_day_windows_equal_to_general_are_not_reported_as_different(m, fake_garmin):
+    profile = {**PROFILE, "userSleepWindows": _windows({})}
+    fake_garmin({"get_devices": DEVICES, "get_primary_training_device": PRIMARY,
+                 "get_device_last_used": {}, "get_user_profile": profile})
+    s = m.garmin_device_status()["sleep_schedule"]
+    assert s["per_day"] == {"days": 7, "differ_from_general": []}
+    calls, _ = _sleep_backend(fake_garmin, profile)
+    same = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:00", "wake": "05:30"})
+    assert same["up_to_date"] and "aviso" not in same
+    prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
+    assert "igual al general" in prev["aviso"] and not _writes(calls)
+
+
+def test_per_day_windows_that_differ_are_listed(m, fake_garmin):
+    profile = {**PROFILE, "userSleepWindows": _windows({"SATURDAY": (82800, 25200)})}
+    calls, _ = _sleep_backend(fake_garmin, profile)
+    prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
+    assert "SATURDAY 23:00–07:00" in prev["aviso"]
+    assert prev["current"]["per_day"]["differ_from_general"] == [
+        {"day": "SATURDAY", "bedtime": "23:00", "wake": "07:00"}]
+    r = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00", "apply": True},
+              elicitation_handler=_yes)
+    assert r["applied"] is True and "SATURDAY" in r["mensaje"]
+
+
+def test_unknown_window_layout_is_said_not_guessed(m, fake_garmin):
+    profile = {**PROFILE, "userSleepWindows": [{"foo": 1}]}
+    calls, _ = _sleep_backend(fake_garmin, profile)
+    prev = _tool(m, "garmin_set_sleep_schedule", {"bedtime": "22:30", "wake": "05:00"})
+    assert prev["current"]["per_day"]["differ_from_general"] is None
+    assert "no pude leer" in prev["aviso"] and not _writes(calls)
