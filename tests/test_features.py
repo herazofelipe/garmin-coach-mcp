@@ -329,3 +329,67 @@ def test_hrv_without_break_keeps_stress_reading(m, fake_garmin):
     assert r["pattern"] == "estres_grande"
     assert r["training_break"]["active"] is False
     assert r["intensity_today"] == "solo suave o descanso"
+
+
+def _device_backend(fake_garmin, factor, nights_new, skin=None):
+    """Same runner; a new sensor from END - nights_new + 1 that reads HRV x factor."""
+    cut = END - timedelta(days=nights_new - 1)
+
+    def hrv(d):
+        return _hrv(d) * (factor if d >= cut else 1.0)
+
+    def sleep(iso):
+        if skin is None:
+            raise RuntimeError("no skin")
+        return {"dailySleepDTO": {"avgSkinTempDeviationC": skin(iso)}}
+
+    fake_garmin({
+        "get_hrv_data_range": lambda a, b: {"hrvSummaries": [
+            {"calendarDate": d.isoformat(), "lastNightAvg": round(hrv(d))} for d in _days(a, b)]},
+        "get_rhr_daily": lambda a, b: [{"calendarDate": d.isoformat(), "value": round(_hr(d))}
+                                       for d in _days(a, b)],
+        "get_hrv_data": {}, "get_rhr_day": {}, "get_sleep_data": sleep,
+    })
+    return cut
+
+
+def test_device_change_with_step_rebuilds_range(m, fake_garmin):
+    cut = _device_backend(fake_garmin, factor=0.75, nights_new=30)
+    r = m.garmin_hrv_analysis(END.isoformat(), device_change=cut.isoformat())
+    dc = r["device_change"]
+    assert dc["step"] and dc["range_rebuilt"] and dc["nights_with_new_device"] == 30
+    assert r["hrv"]["nights_in_reference"] == 30          # only the new sensor's nights
+    assert r["hrv"]["status"] == "within"                 # not read as fatigue
+    assert r["pattern"] != "fatiga_acumulada"
+
+
+def test_device_change_in_transition_keeps_range_and_warns(m, fake_garmin):
+    cut = _device_backend(fake_garmin, factor=0.75, nights_new=5)
+    r = m.garmin_hrv_analysis(END.isoformat(), device_change=cut.isoformat())
+    dc = r["device_change"]
+    assert dc["in_transition"] and not dc["range_rebuilt"]
+    if r["pattern"] not in ("estable", "sin_vfc"):
+        assert "Transición de sensor" in r["advice"]
+
+
+def test_device_change_same_sensor_keeps_range(m, fake_garmin, monkeypatch):
+    cut = _device_backend(fake_garmin, factor=1.0, nights_new=30)
+    monkeypatch.setenv("GARMIN_DEVICE_CHANGE", cut.isoformat())   # read from the environment
+    r = m.garmin_hrv_analysis(END.isoformat())
+    assert r["device_change"]["step"] is False and not r["device_change"]["range_rebuilt"]
+
+
+def test_skin_temperature_flag_against_own_nights(m, fake_garmin):
+    last = END.isoformat()
+    _device_backend(fake_garmin, factor=1.0, nights_new=200,
+                    skin=lambda iso: 1.2 if iso == last else _rnd.gauss(0, 0.15))
+    r = m.garmin_hrv_analysis(last)
+    assert r["skin_temp"]["high"] is True and "síntomas" in r["advice"]
+    t = m.garmin_get_skin_temperature(end_date=last)
+    assert t["last_night_vs_usual"]["high"] is True and "alert" in t
+
+
+def test_no_skin_sensor_is_harmless(m, fake_garmin):
+    _device_backend(fake_garmin, factor=1.0, nights_new=200)
+    r = m.garmin_hrv_analysis(END.isoformat())
+    assert r["skin_temp"] is None and r["device_change"] is None

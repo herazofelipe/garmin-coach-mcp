@@ -23,6 +23,9 @@ against your own data, not absolute values or comparisons with other people.
 | Starting a loading block | a stable, in-range or rising baseline is a good moment; higher baseline vagal activity is associated with larger aerobic gains | Hautala 2003; Altini |
 | Subjective override | how the runner feels overrides the data when they disagree | Alfonso 2025; Altini |
 | Data quality note | nocturnal wrist HRV vs ECG | Dial 2025 |
+| Training break (`training_break`) | last 14 days of Garmin load vs the 42 before, per week; under half → low HRV or high resting HR read as detraining | Coyle 1986; Buchheit 2009, 2011; Pereira 2016 |
+| New device (`device_change`) | new sensor's nights vs the previous range; with 21 nights and a mean > 1 SD away, the range is rebuilt from the new nights | coaching rule (same 1 SD as the long-term check) |
+| Skin temperature (`skin_temp`) | last night vs the mean ± 2 SD of up to 28 previous nights; a prompt to ask about symptoms, no validated threshold | Smarr 2020; Mitratza 2022 |
 
 - Kiviniemi AM et al. Endurance training guided individually by daily heart rate variability measurements. Eur J Appl Physiol 2007;101:743-51. [doi:10.1007/s00421-007-0552-2](https://doi.org/10.1007/s00421-007-0552-2)
 - Plews DJ et al. Heart rate variability in elite triathletes, is variation in variability the key to effective training? Eur J Appl Physiol 2012;112:3729-41. [doi:10.1007/s00421-012-2354-4](https://doi.org/10.1007/s00421-012-2354-4)
@@ -37,6 +40,12 @@ against your own data, not absolute values or comparisons with other people.
 - Bulte KR et al. Use of heart-rate variability to examine readiness to perform in response to overload and taper in swimmers. Int J Sports Physiol Perform 2025;20:918-24. [doi:10.1123/ijspp.2024-0362](https://doi.org/10.1123/ijspp.2024-0362)
 - Alfonso C et al. Individual training prescribed by heart rate variability, heart rate and well-being scores in experienced cyclists. Sci Rep 2025;15:34023. [doi:10.1038/s41598-025-13540-z](https://doi.org/10.1038/s41598-025-13540-z)
 - Dial MB et al. Validation of nocturnal resting heart rate and heart rate variability in consumer wearables. Physiol Rep 2025;13:e70527. [doi:10.14814/phy2.70527](https://doi.org/10.14814/phy2.70527)
+- Coyle EF, Hemmert MK, Coggan AR. Effects of detraining on cardiovascular responses to exercise: role of blood volume. J Appl Physiol 1986;60:95-9. [doi:10.1152/jappl.1986.60.1.95](https://doi.org/10.1152/jappl.1986.60.1.95)
+- Buchheit M et al. Exercise-induced plasma volume expansion and post-exercise parasympathetic reactivation. Eur J Appl Physiol 2009;105:471-81. [doi:10.1007/s00421-008-0925-1](https://doi.org/10.1007/s00421-008-0925-1)
+- Buchheit M et al. Physiological and performance adaptations to an in-season soccer camp in the heat: associations with heart rate and heart rate variability. Scand J Med Sci Sports 2011;21:e477-85. [doi:10.1111/j.1600-0838.2011.01378.x](https://doi.org/10.1111/j.1600-0838.2011.01378.x)
+- Pereira LA et al. The impact of detraining on cardiac autonomic function and specific endurance and muscle power performances of high-level endurance runners. J Sports Med Phys Fitness 2016;56:1583-91. [PMID 26986993](https://pubmed.ncbi.nlm.nih.gov/26986993/)
+- Smarr BL et al. Feasibility of continuous fever monitoring using wearable devices. Sci Rep 2020;10:21640. [doi:10.1038/s41598-020-78355-6](https://doi.org/10.1038/s41598-020-78355-6)
+- Mitratza M et al. The performance of wearable sensors in the detection of SARS-CoV-2 infection: a systematic review. Lancet Digit Health 2022;4:e370-83. [doi:10.1016/S2589-7500(22)00019-X](https://doi.org/10.1016/S2589-7500(22)00019-X)
 - Altini M. HRV4Training newsletter: normal range, normalized HRV, coefficient of variation, parasympathetic saturation. [hrv4training.substack.com](https://hrv4training.substack.com)
 
 ## Aerobic decoupling, cardiac drift, HR recovery — `garmin_get_activity_dynamics`

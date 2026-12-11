@@ -80,17 +80,21 @@ bundle includes the two skills for $8 instead of $10.
 weather station, which can be tens of km away. The server also queries Open-Meteo at the run's
 GPS point for the hours nearest start and end, and warns when Garmin's station is > 15 km away.
 
-**HRV analysis.** `garmin_hrv_analysis` reads the last 66 nights and compares your 7-day HRV
+**HRV analysis.** `garmin_hrv_analysis` reads up to 186 nights and compares your 7-day HRV
 baseline (ln rMSSD) with your own normal range (90-day mean ± 0.5 SD, checked against a 180-day reference), together with resting HR,
 HR-normalized HRV and day-to-day variation. It returns a pattern (stable, accumulated fatigue,
 major stressor, saturation or fatigue, abnormally high HRV...) and today's intensity. It is
 built for any runner: every number is compared with the runner's own data, never with
 population values. HRV is used mainly to hold back (a high value is not a green light), and
-how the runner feels overrides the data. Methods and sources: [REFERENCES.md](REFERENCES.md).
+how the runner feels overrides the data. It also accounts for a training break
+(`training_break`), a change of the device that measures nightly HRV (`device_change` or the
+`GARMIN_DEVICE_CHANGE` variable: it compares the new sensor with the old one and rebuilds the
+range if it reads differently) and, when there is a sensor, last night's skin temperature
+against the runner's own nights (`skin_temp`). Methods and sources: [REFERENCES.md](REFERENCES.md).
 
-**Cycle and skin temperature.** Skin temperature needs a watch with Garmin's Elevate Gen 5
-sensor (fēnix 7 Pro/8, epix Pro, Venu 3/4, Venu X1, Forerunner 570/970); the Forerunner 965/265
-don't have it. Cycle data needs cycle tracking turned on in Garmin Connect. The server reads
+**Cycle and skin temperature.** Skin temperature needs a device with a skin-temperature sensor
+(Elevate Gen 5 watches such as fēnix 7 Pro/8, epix Pro, Venu 3/4, Venu X1, Forerunner 570/970;
+the Index Sleep Monitor; the CIRQA band); the Forerunner 965/265 don't have it. Cycle data needs cycle tracking turned on in Garmin Connect. The server reads
 both, detects the post-ovulation temperature shift (3-over-6 rule) and returns training
 considerations with references (symptoms first, heat tolerance and HRV in the luteal phase). The
 morning check and the calibration add a short cycle block only when the account tracks it.
@@ -192,7 +196,7 @@ cuestan $8 en lugar de $10 en el pack
 Al borrar entrenamientos, el servidor te pide confirmación (si tu cliente lo permite). El servidor publica además un skill gratuito por MCP (`garmin-connect-basics`) que le enseña al
 agente a usar bien estas herramientas. Incluye análisis de VFC frente a tu propio rango normal (`garmin_hrv_analysis`: línea base de 7
 días frente a 90 días (y 180 de referencia), FC en reposo, VFC normalizada y variación día a día, con la intensidad
-recomendada para hoy), temperatura de la piel (relojes con sensor Elevate Gen 5; no el Forerunner 965/265) y
+recomendada para hoy), temperatura de la piel (dispositivos con sensor: Elevate Gen 5, Index Sleep Monitor o banda CIRQA; no el Forerunner 965/265) y
 ciclo menstrual (si está activado en Garmin Connect) para organizar entrenamientos por fase y
 síntomas. Las estimaciones de ovulación y ventana fértil son orientativas: no es un dispositivo
 médico ni un método anticonceptivo. Las referencias de cada cálculo están en

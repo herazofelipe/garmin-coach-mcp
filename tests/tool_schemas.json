@@ -832,6 +832,18 @@
     "default": null,
     "description": "día a evaluar 'YYYY-MM-DD' (por defecto hoy)."
    },
+   "device_change": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "fecha 'YYYY-MM-DD' en que cambiaste el dispositivo que mide la VFC\nnocturna (por defecto, la de GARMIN_DEVICE_CHANGE si existe)."
+   },
    "include_days": {
     "default": false,
     "description": "añade las últimas 14 noches (rMSSD y FC en reposo).",

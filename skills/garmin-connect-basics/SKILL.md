@@ -39,6 +39,11 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 - If it returns `training_break.applies: true`, the runner trained much less for 2 weeks: low
   HRV or high resting HR is detraining, and `intensity_today` is "retoma progresiva" (restart
   progressively; rest only with symptoms).
+- `device_change` (after switching the device that measures nightly HRV): while
+  `in_transition` is true, a change against the range may be the sensor, so decide by feel; if
+  `range_rebuilt` is true, the range now uses the new device's nights only.
+- `skin_temp.high: true`: last night's skin temperature was above the runner's own nights. Ask
+  about symptoms; fever or feeling unwell means rest. It is not a diagnosis.
 
 ## Trends
 

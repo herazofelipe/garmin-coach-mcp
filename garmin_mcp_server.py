@@ -1394,7 +1394,7 @@ def garmin_morning_check(date: Optional[str] = None) -> dict:
 
     Returns:
         dict: {"date", "training_readiness", "hrv", "resting_hr", "sleep", "body_battery",
-               "skin_temp" (solo relojes con sensor), "cycle" (solo si registra su ciclo)}.
+               "skin_temp" (solo dispositivos con sensor), "cycle" (solo si registra su ciclo)}.
               Cada bloque puede ser null si Garmin aún no lo calculó.
     """
     cdate = _d(date)
@@ -4182,9 +4182,9 @@ def garmin_unschedule_workout(scheduled_id: str) -> dict:
 # --------------------------------------------------------------------------- #
 # Herramientas — temperatura de la piel y ciclo menstrual (LECTURA)
 # --------------------------------------------------------------------------- #
-# Temperatura de la piel: Garmin la mide durante el sueño solo en relojes con sensor
-# Elevate Gen 5 (fēnix 7 Pro y 8, epix Pro, Venu 3/4, Venu X1, Forerunner 570/970...).
-# Los Forerunner 965/265 no la tienen. No es una temperatura absoluta: es la
+# Temperatura de la piel: Garmin la mide durante el sueño solo en dispositivos con sensor
+# (Elevate Gen 5 de fēnix 7 Pro y 8, epix Pro, Venu 3/4, Venu X1, Forerunner 570/970...;
+# Index Sleep Monitor; banda CIRQA). Los Forerunner 965/265 no la tienen. No es una temperatura absoluta: es la
 # desviación de cada noche frente a la línea base personal (3 noches para empezar,
 # ~20 noches de referencia). Llega en la raíz de la respuesta de sueño:
 # skinTempDataExists, avgSkinTempDeviationC/F, skinTempCalibrationDays.
@@ -4532,10 +4532,11 @@ def garmin_get_skin_temperature(start_date: Optional[str] = None,
     (°C), noche a noche, con resumen y detección del desplazamiento térmico bifásico
     (regla 3 sobre 6) que suele marcar el paso a la fase lútea.
 
-    Solo relojes con sensor Elevate Gen 5 (fēnix 7 Pro/8, epix Pro, Venu 3/4, Venu X1,
-    Forerunner 570/970...). Los Forerunner 965/265 no miden temperatura de la piel.
-    Una desviación alta aislada (≈ +1 °C o más) también puede deberse a enfermedad,
-    alcohol o un dormitorio caluroso.
+    Solo dispositivos con sensor de temperatura de la piel (Elevate Gen 5 de fēnix 7 Pro/8,
+    epix Pro, Venu 3/4, Venu X1, Forerunner 570/970, Index Sleep Monitor, y la banda CIRQA).
+    Los Forerunner 965/265 no la miden. La última noche se compara con tus noches previas
+    (media ± 2 DE): por encima, pregunta por síntomas; también la suben el alcohol, una cena
+    tarde o un cuarto caluroso.
 
     Args:
         start_date: Fecha inicial ISO. Por defecto 35 días antes de end_date.
@@ -4557,16 +4558,18 @@ def garmin_get_skin_temperature(start_date: Optional[str] = None,
                                "nights": s["nights"]}
         if not s["supported"]:
             out["note"] = ("Sin datos de temperatura de la piel en las últimas noches: el "
-                           "reloj no tiene el sensor (p. ej. Forerunner 965/265) o no se "
+                           "dispositivo no tiene el sensor (p. ej. Forerunner 965/265) o no se "
                            "usó para dormir.")
             return out
         vals = [n["deviation_c"] for n in s["nights"]]
         out["summary"] = {"mean": round(sum(vals) / len(vals), 2), "min": min(vals),
                           "max": max(vals), "last": vals[-1]}
         out["temperature_shifts"] = _temp_shifts(s["nights"])
-        if vals[-1] >= 1.0:
-            out["alert"] = ("Última noche ≥ +1 °C sobre la línea base: descarta fiebre o "
-                            "enfermedad antes de una sesión intensa.")
+        flag = _skin_flag(s["nights"])
+        if flag:
+            out["last_night_vs_usual"] = flag
+            if flag.get("high"):
+                out["alert"] = flag["note"]
         return out
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -4758,7 +4761,7 @@ def garmin_cycle_insights(date: Optional[str] = None, lookback_days: int = 60) -
             "ovulation_confirmed": bool(this_shift),
             "note": ("La temperatura confirma la ovulación a posteriori (tras 3 noches "
                      "altas); no la anticipa.") if skin["supported"] else
-                    "El reloj no registra temperatura de la piel (p. ej. Forerunner 965).",
+                    "El dispositivo no registra temperatura de la piel (p. ej. Forerunner 965).",
         },
         "day_log": cur.get("day_log"),
         "training_considerations": _training_notes(phase, cur.get("cycle_type"),
@@ -4810,10 +4813,15 @@ HRV_CV_SD = 1.0           # CV "alto" o "bajo": ± 1 DE de sus propios valores (
 HRV_SAT_R = 0.2           # correlación ln rMSSD–RR por debajo de esto: posible saturación
 HRV_FAR_SD = 1.0          # por encima de media + 1 DE: VFC anormalmente alta (no solo alta)
 # Pausa de entrenamiento: carga de los últimos 14 días frente a los 42 anteriores (por semana).
-# Por debajo de la mitad, VFC baja o FC en reposo alta es desentrenamiento (volumen
-# plasmático; Buchheit 2009/2011, Pereira 2016), no un estrés: se retoma progresivo.
+# Por debajo de la mitad, VFC baja o FC en reposo alta es desentrenamiento, no un estrés: el
+# volumen plasmático cae sin entrenar (Coyle 1986), la VFC lo sigue (Buchheit 2009/2011) y
+# 4 semanas sin entrenar bajaron la VFC en reposo (Pereira 2016). Se retoma progresivo.
 BREAK_RECENT_DAYS, BREAK_PREV_DAYS, BREAK_RATIO = 14, 42, 0.5
 BREAK_PATTERNS = {"estres_grande", "fatiga_acumulada", "fc_reposo_alta"}
+# Cambio de dispositivo (otro sensor de VFC/FC en reposo): fecha en GARMIN_DEVICE_CHANGE o en
+# el argumento device_change. Con 21 noches del nuevo, si su media se aleja más de 1 DE de
+# la de antes, el rango se rehace solo con noches del dispositivo nuevo.
+DEVICE_CHANGE_ENV = "GARMIN_DEVICE_CHANGE"
 HRV_DISCLAIMER = (
     "Indicadores de entrenamiento, no un dispositivo médico. La VFC nocturna de muñeca "
     "tiene error frente al ECG: usa la tendencia frente a tu propio rango, no el valor "
@@ -4837,10 +4845,13 @@ HRV_REFERENCES = [
     "Bulte KR et al. Int J Sports Physiol Perform 2025;20:918-24. "
     "doi:10.1123/ijspp.2024-0362",
     "Alfonso C et al. Sci Rep 2025;15:34023. doi:10.1038/s41598-025-13540-z",
+    "Coyle EF et al. J Appl Physiol 1986;60:95-9. doi:10.1152/jappl.1986.60.1.95",
     "Buchheit M et al. Eur J Appl Physiol 2009;105:471-81. doi:10.1007/s00421-008-0925-1",
     "Buchheit M et al. Scand J Med Sci Sports 2011;21:e477-85. "
     "doi:10.1111/j.1600-0838.2011.01378.x",
     "Pereira LA et al. J Sports Med Phys Fitness 2016;56:1583-91. PMID 26986993",
+    "Smarr BL et al. Sci Rep 2020;10:21640. doi:10.1038/s41598-020-78355-6",
+    "Mitratza M et al. Lancet Digit Health 2022;4:e370-83. doi:10.1016/S2589-7500(22)00019-X",
     "Dial MB et al. Physiol Rep 2025;13:e70527. doi:10.14814/phy2.70527",
     "Altini M. HRV4Training (hrv4training.substack.com): rango normal, VFC normalizada, CV",
 ]
@@ -4895,6 +4906,95 @@ def _hrv_inputs(d0: _date, d1: _date) -> tuple[dict, dict, dict]:
     hr = {d: float(r["resting_hr"]) for d, r in rhr.items()
           if isinstance(r.get("resting_hr"), (int, float)) and 25 <= r["resting_hr"] <= 120}
     return ln, hr, hrv
+
+
+def _device_change_date(arg: Optional[str], d1: _date) -> Optional[_date]:
+    """Fecha del cambio de dispositivo: el argumento o la variable de entorno. Solo cuenta
+    si cae dentro de los 180 días que mira el análisis."""
+    raw = (arg or os.environ.get(DEVICE_CHANGE_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        dc = _iso(raw[:10])
+    except Exception:  # noqa: BLE001 — fecha mal escrita: se ignora
+        return None
+    if dc > d1 or (d1 - dc).days >= HRV_LONG_DAYS:
+        return None
+    return dc
+
+
+def _device_split(ln: dict, hr: dict, dc: _date, ref_days: int) -> tuple[dict, dict, dict]:
+    """Compara las noches del dispositivo nuevo (desde dc) con las de antes. Con un
+    escalón (> 1 DE) y noches suficientes, deja solo las noches nuevas."""
+    cut = dc.isoformat()
+    start = (dc - timedelta(days=ref_days)).isoformat()
+
+    def stats(series: dict) -> dict:
+        after = [v for d, v in series.items() if d >= cut]
+        before = [v for d, v in series.items() if start <= d < cut]
+        mb, sdb = _mean_sd(before)
+        ma = sum(after) / len(after) if after else None
+        diff = (ma - mb) / sdb if (ma is not None and mb is not None and sdb) else None
+        return {"after": len(after), "before": len(before), "mean_after": ma,
+                "mean_before": mb, "diff_sd": diff}
+
+    sh, sr = stats(ln), stats(hr)
+    nights = sh["after"]
+    step = any(x["diff_sd"] is not None and abs(x["diff_sd"]) > HRV_SHIFT_SD for x in (sh, sr))
+    rebuilt = nights >= HRV_MIN_RANGE and step
+    info: dict[str, Any] = {
+        "date": cut, "nights_with_new_device": nights,
+        "hrv_mean_ms_before": round(math.exp(sh["mean_before"])) if sh["mean_before"] is not None else None,
+        "hrv_mean_ms_after": round(math.exp(sh["mean_after"])) if sh["mean_after"] is not None else None,
+        "resting_hr_mean_before": round(sr["mean_before"], 1) if sr["mean_before"] is not None else None,
+        "resting_hr_mean_after": round(sr["mean_after"], 1) if sr["mean_after"] is not None else None,
+        "difference_sd": {"hrv": round(sh["diff_sd"], 2) if sh["diff_sd"] is not None else None,
+                          "resting_hr": round(sr["diff_sd"], 2) if sr["diff_sd"] is not None else None},
+        "in_transition": nights < HRV_MIN_RANGE,
+        "step": step if nights >= HRV_MIN_RANGE else None,
+        "range_rebuilt": rebuilt,
+    }
+    if rebuilt:
+        info["note"] = ("El dispositivo nuevo mide distinto (más de 1 DE): el rango se rehízo "
+                        "solo con sus noches.")
+        return ({d: v for d, v in ln.items() if d >= cut},
+                {d: v for d, v in hr.items() if d >= cut}, info)
+    if nights < HRV_MIN_RANGE:
+        info["note"] = (f"Transición de sensor: {nights} de {HRV_MIN_RANGE} noches con el "
+                        "dispositivo nuevo. Un cambio frente a tu rango puede ser del sensor y "
+                        "no tuyo: decide por sensaciones.")
+    else:
+        info["note"] = "El dispositivo nuevo mide como el anterior: se mantiene el rango."
+    return ln, hr, info
+
+
+SKIN_FLAG_MIN_NIGHTS, SKIN_FLAG_PREV, SKIN_FLAG_SD = 14, 28, 2.0
+
+
+def _skin_flag(nights: list[dict]) -> Optional[dict]:
+    """Última noche de temperatura de la piel frente a tus noches previas (media ± 2 DE de
+    hasta 28). No hay umbral validado para wearables: es una señal para preguntar por
+    síntomas, no un diagnóstico (Smarr 2020; Mitratza 2022)."""
+    pts = [n for n in nights if isinstance(n.get("deviation_c"), (int, float))]
+    if not pts:
+        return None
+    last, prev = pts[-1], [n["deviation_c"] for n in pts[:-1]][-SKIN_FLAG_PREV:]
+    out: dict[str, Any] = {"date": last["date"], "deviation_c": last["deviation_c"],
+                           "nights_used": len(prev)}
+    if len(prev) < SKIN_FLAG_MIN_NIGHTS:
+        out.update(high=None, note=f"Construyendo tu rango de temperatura: {len(prev)} de "
+                                   f"{SKIN_FLAG_MIN_NIGHTS} noches.")
+        return out
+    m, sd = _mean_sd(prev)
+    hi = m + SKIN_FLAG_SD * (sd or 0)
+    out.update(usual_range_c=[round(m - SKIN_FLAG_SD * (sd or 0), 2), round(hi, 2)],
+               high=last["deviation_c"] > hi)
+    if out["high"]:
+        out["note"] = ("Temperatura de la piel por encima de tu rango anoche: pregunta por "
+                       "síntomas (fiebre, malestar, garganta). Con síntomas, descanso. También "
+                       "la suben el alcohol, una cena tarde, un cuarto caluroso o, en mujeres, "
+                       "la fase lútea.")
+    return out
 
 
 def _training_break(d1: _date) -> Optional[dict]:
@@ -5039,7 +5139,8 @@ def _hrv_pattern(h: Optional[str], r: Optional[str], ratio: Optional[str],
 @_bg_tool(name="garmin_hrv_analysis",
           annotations={"title": "VFC frente a tu rango normal", **_RO_CYCLE})
 def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
-                        reference_days: int = HRV_RANGE_DAYS) -> dict:
+                        reference_days: int = HRV_RANGE_DAYS,
+                        device_change: Optional[str] = None) -> dict:
     """Interpreta la VFC (HRV) nocturna y la FC en reposo frente al rango normal del corredor.
 
     Úsala antes de una sesión de calidad, al planificar la semana o cuando la VFC "baja"
@@ -5052,6 +5153,9 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
     con la intensidad recomendada para hoy. Si vienes de una pausa de entrenamiento (2
     semanas con menos de la mitad de tu carga habitual), la VFC baja o la FC en reposo alta
     se leen como desentrenamiento y la indicación pasa a retoma progresiva (training_break).
+    Tras un cambio de dispositivo (device_change o la variable GARMIN_DEVICE_CHANGE) compara
+    el sensor nuevo con el anterior y, si mide distinto, rehace el rango con sus noches.
+    Si hay temperatura de la piel, la compara con tus noches previas (skin_temp).
 
     Reglas: decide por la línea base, no por una noche suelta; la VFC sirve sobre todo
     para frenar (una VFC alta no es luz verde); si las sensaciones contradicen los datos,
@@ -5062,11 +5166,13 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
         date: día a evaluar 'YYYY-MM-DD' (por defecto hoy).
         include_days: añade las últimas 14 noches (rMSSD y FC en reposo).
         reference_days: días del rango normal, de 42 a 180 (por defecto 90).
+        device_change: fecha 'YYYY-MM-DD' en que cambiaste el dispositivo que mide la VFC
+            nocturna (por defecto, la de GARMIN_DEVICE_CHANGE si existe).
 
     Returns:
         dict: {"date", "pattern", "meaning", "intensity_today", "advice", "hrv",
                "resting_hr", "normalized_hrv", "cv", "saturation_check", "training_break",
-               "garmin",
+               "device_change", "skin_temp", "garmin",
                "reference", "reference_shift", "ask_the_runner", "data_quality", "references",
                "disclaimer"}.
     """
@@ -5080,6 +5186,10 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
             raise ValueError("reference_days debe estar entre 42 y 180.")
         d0 = d1 - timedelta(days=max(ref_days, HRV_LONG_DAYS) + HRV_BASE_DAYS - 2)
         ln, hr, raw = _hrv_inputs(d0, d1)
+        dc = _device_change_date(device_change, d1)
+        dev_info = None
+        if dc:
+            ln, hr, dev_info = _device_split(ln, hr, dc, ref_days)
         rr = {d: 60.0 / v for d, v in hr.items()}                     # RR medio en s
         ratio = {d: ln[d] / rr[d] for d in ln if d in rr}
 
@@ -5271,6 +5381,15 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
                              "entrenamiento constante."}
         elif brk:
             brk["applies"] = False
+        if dev_info and dev_info["in_transition"] and pat["pattern"] not in ("estable", "sin_vfc"):
+            pat = {**pat, "advice": pat["advice"] + " " + dev_info["note"]}
+        try:
+            skin_s = _skin_series(d1 - timedelta(days=SKIN_FLAG_PREV), d1)
+            skin = _skin_flag(skin_s["nights"]) if skin_s["supported"] else None
+        except Exception:  # noqa: BLE001
+            skin = None
+        if skin and skin.get("high"):
+            pat = {**pat, "advice": pat["advice"] + " " + skin["note"]}
         last = raw.get(d1.isoformat()) or {}
         out: dict[str, Any] = {
             "date": d1.isoformat(),
@@ -5278,6 +5397,7 @@ def garmin_hrv_analysis(date: Optional[str] = None, include_days: bool = False,
             "intensity_today": pat["intensity"], "advice": pat["advice"],
             "hrv": hrv_out, "resting_hr": rhr_out, "normalized_hrv": norm_out, "cv": cv_out,
             "saturation_check": sat_out, "training_break": brk,
+            "device_change": dev_info, "skin_temp": skin,
             "reference": reference_out, "reference_shift": reference_shift,
             "garmin": {"hrv_status": last.get("status"),
                        "balanced_range_ms": [last.get("balanced_low"),
