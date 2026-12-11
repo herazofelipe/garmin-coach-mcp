@@ -260,3 +260,36 @@ def test_threshold_trend_reports_change_and_lagging_zones(m, fake_garmin):
 def test_zones_check_in_sync_when_garmin_moved_them(m, fake_garmin):
     _lt_backend(fake_garmin, used=161, now_hr=161)
     assert m.garmin_threshold_trend(4)["zones_check"]["in_sync"] is True
+
+
+def _lt_rows_backend(fake_garmin, rows, measured_on):
+    return fake_garmin({
+        "get_lactate_threshold": lambda latest=True, **kw: (
+            {"speed_and_heart_rate": {"heartRate": rows[-1]["value"], "speed": 3.6,
+                                      "calendarDate": measured_on}} if latest else
+            {"heart_rate": rows, "speed": [], "power": []}),
+        "get_heart_rate_zones": [RUN_LT],
+    })
+
+
+def test_no_new_measurement_in_4_weeks_is_empty_not_zero(m, fake_garmin):
+    end = m_date_today()
+    # measured 6 weeks ago; Garmin repeats that value every week afterwards
+    rows = [{"from": (end - timedelta(weeks=w)).isoformat(),
+             "value": 157 if w <= 6 else 152} for w in range(14, -1, -1)]
+    _lt_rows_backend(fake_garmin, rows, (end - timedelta(weeks=6)).isoformat())
+    r = m.garmin_threshold_trend(12)
+    assert r["change_hr_bpm"]["4_weeks"] is None
+    assert r["change_detail"]["4_weeks"]["new_measurements"] == 0
+    assert r["change_hr_bpm"]["12_weeks"] == 5.0
+
+
+def test_12_week_change_without_a_value_exactly_at_the_start(m, fake_garmin):
+    end = m_date_today()
+    # first data 11 weeks ago (after the 12-week cut), nothing earlier
+    rows = [{"from": (end - timedelta(weeks=11)).isoformat(), "value": 150},
+            {"from": (end - timedelta(weeks=6)).isoformat(), "value": 157}]
+    _lt_rows_backend(fake_garmin, rows, (end - timedelta(weeks=6)).isoformat())
+    r = m.garmin_threshold_trend(12)
+    assert r["change_hr_bpm"]["12_weeks"] == 7.0
+    assert r["change_detail"]["12_weeks"]["from"] == rows[0]["from"]

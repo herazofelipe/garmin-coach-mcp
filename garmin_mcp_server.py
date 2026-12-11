@@ -3776,12 +3776,39 @@ def _stat_series(rows: Any) -> list[tuple[str, float]]:
     return sorted(out.items())
 
 
-def _change(series: list, days: int, end: _date) -> Optional[float]:
-    if not series:
-        return None
+_LT_LOOKBACK_WEEKS = 12   # semanas extra que se piden para tener la medición previa al periodo
+
+
+def _measurements(series: list) -> list:
+    """Puntos donde el umbral cambia: Garmin puede repetir el último valor cada semana."""
+    out: list = []
+    for d, v in series:
+        if not out or round(v) != round(out[-1][1]):
+            out.append((d, v))
+    return out
+
+
+def _change(series: list, days: int, end: _date,
+            measured_on: Optional[str] = None) -> tuple[Optional[float], dict]:
+    """Cambio del umbral en el periodo: última medición menos la vigente al empezar el periodo
+    (la última antes del corte o, si no hay, la primera dentro). Sin mediciones nuevas dentro
+    del periodo no hay cambio que medir: None, no 0."""
     cut = (end - timedelta(days=days)).isoformat()
-    before = [v for d, v in series if d <= cut]
-    return round(series[-1][1] - before[-1], 1) if before else None
+    series = _measurements(series)
+    inside = [(d, v) for d, v in series if d > cut]
+    if not inside or (measured_on and measured_on <= cut):
+        return None, {"new_measurements": 0,
+                      "last_measured": measured_on or (series[-1][0] if series else None),
+                      "note": "Sin mediciones nuevas del umbral en el periodo."}
+    before = [(d, v) for d, v in series if d <= cut]
+    base = before[-1] if before else inside[0]
+    last = series[-1]
+    if base == last:
+        return None, {"new_measurements": len(inside), "last_measured": last[0],
+                      "note": "Una sola medición en el periodo: no hay con qué comparar."}
+    return round(last[1] - base[1], 1), {"from": base[0], "from_value": round(base[1]),
+                                         "to": last[0], "to_value": round(last[1]),
+                                         "new_measurements": len(inside) - (0 if before else 1)}
 
 
 @mcp.tool(
@@ -3803,23 +3830,29 @@ def garmin_threshold_trend(weeks: int = 12) -> dict:
         end = _date.fromisoformat(_d(None))
         start = end - timedelta(weeks=weeks)
         lt_now = _lt_compact()
-        raw = _call("get_lactate_threshold", latest=False, start_date=start.isoformat(),
+        # Se piden semanas extra para conocer el umbral vigente al empezar el periodo.
+        fetch_from = end - timedelta(weeks=min(weeks + _LT_LOOKBACK_WEEKS, 64))
+        raw = _call("get_lactate_threshold", latest=False, start_date=fetch_from.isoformat(),
                     end_date=end.isoformat(), aggregation="weekly") or {}
         hr = _stat_series(raw.get("heart_rate"))
         sp = _stat_series(raw.get("speed"))
-        weekly = [{"week_of": d, "threshold_hr": int(round(v))} for d, v in hr]
+        weekly = [{"week_of": d, "threshold_hr": int(round(v))} for d, v in hr
+                  if d >= start.isoformat()]
         pace = dict((d, _lthr_pace(v)) for d, v in sp)
         for w in weekly:
             w["threshold_pace_min_km"] = pace.get(w["week_of"])
         out = {
             "current": lt_now,
             "weekly": weekly,
-            "change_hr_bpm": {"4_weeks": _change(hr, 28, end), "12_weeks": _change(hr, 84, end)},
+            "change_hr_bpm": {}, "change_detail": {},
             "zones_check": None,
             "note": "Una subida de la FC de umbral o un ritmo de umbral más rápido indican mejor "
                     "forma; los objetivos de los entrenamientos se fijan con los valores "
                     "vigentes. Por defecto Garmin ajusta las zonas solo.",
         }
+        for label, days in (("4_weeks", 28), ("12_weeks", 84)):
+            out["change_hr_bpm"][label], out["change_detail"][label] = _change(
+                hr, days, end, lt_now.get("measured_on"))
         try:
             out["zones_check"] = _zones_check(lt_now.get("threshold_hr_bpm"))
         except Exception as e:  # noqa: BLE001
