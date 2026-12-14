@@ -80,6 +80,8 @@ bundle includes the two skills for $8 instead of $10.
 | Sleep and performance | `garmin_sleep_performance`: pace at the same heart rate after your best third of nights against your worst third |
 | DFA α1 | `garmin_hrv_dfa`: DFA α1 of heart-rate variability in a session from the FIT file's beat intervals (chest strap and "Log HRV" on the watch): artifacts, minutes per band, first vs last third, and the HR where α1 crosses 0.75 and 0.5 after a ramp |
 | Power curve | `garmin_power_curve`: best running power for 1 to 60 min, last 6 weeks against before, and critical power (CP, W') from the 3-20 min bests |
+| Best efforts | `garmin_best_efforts`: fastest 400 m, 1 km, mile, 3, 5, 10, 15 km, half, 30 km and marathon inside any stretch of your runs (or of one run), top 3 per distance and last 6 weeks against before |
+| Quality sessions | `garmin_quality_sessions`: each run labelled race, intervals, threshold, tempo or easy (with the reason), long runs, weekly quality count, easy/moderate/hard split and back-to-back hard days |
 
 **Session weather** (`include_weather=true` in the activity analysis): Garmin uses its nearest
 weather station, which can be tens of km away. The server also queries Open-Meteo at the run's

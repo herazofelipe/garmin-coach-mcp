@@ -64,6 +64,11 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   α1 0.75 / 0.5) only comes from a ramp or progressive run; report the artifact % with it.
 - Power curve: `garmin_power_curve` (best running power 1-60 min and critical power). The bests
   come from training, not maximal tests: a duration never run all-out stays low, and so does CP.
+- Best efforts: `garmin_best_efforts` (fastest 400 m to marathon inside any stretch of a run;
+  training stretches, not official times; treadmill left out unless asked).
+- Quality sessions: `garmin_quality_sessions` (each run labelled race, intervals, threshold,
+  tempo or easy, long runs, weekly easy/moderate/hard split, back-to-back hard days). The label
+  follows Garmin's data, not the plan.
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
   do not recreate it. To fix one: confirm with the user, delete the old one, create the new one.
 - **Always confirm with the user before deleting anything.** Never delete activities.

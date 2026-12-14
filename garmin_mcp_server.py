@@ -5809,6 +5809,444 @@ def garmin_power_curve(days: int = 90, include_treadmill: bool = False,
 
 
 # --------------------------------------------------------------------------- #
+# Herramientas — mejores segmentos de carrera (LECTURA)
+# --------------------------------------------------------------------------- #
+# Tu tiempo más rápido en cada distancia (400 m a maratón) dentro de CUALQUIER tramo de tus
+# carreras, no solo en carreras completas de esa distancia. Se calcula en el servidor con la
+# serie distancia-tiempo de cada actividad (get_activity_details): para cada punto de partida
+# se busca dónde se completa la distancia y se interpola el tiempo entre las dos muestras
+# vecinas. Tiempo del cronómetro (sumDuration): la auto-pausa no cuenta; una parada sin
+# auto-pausa sí cuenta (el resultado queda más lento, nunca más rápido). Un salto del GPS
+# (más de 12 m/s entre dos muestras) invalida las ventanas que lo contienen.
+EFFORT_DISTANCES = ((400, "400 m"), (1000, "1 km"), (1609.344, "1 milla"),
+                    (3000, "3 km"), (5000, "5 km"), (10000, "10 km"), (15000, "15 km"),
+                    (21097.5, "Media maratón"), (30000, "30 km"), (42195, "Maratón"))
+EFFORT_MAX_STEP_MPS = 12.0      # más rápido entre dos muestras = salto del GPS
+EFFORT_MAX_AVG_MPS = 10.0       # más rápido en todo el tramo = imposible (récord 400 m ≈ 9,3)
+EFFORT_RECENT_DAYS = 42
+_effort_cache: dict[str, dict] = {}
+
+
+def _clock(seconds: Optional[float]) -> Optional[str]:
+    """Tiempo de carrera legible: m:ss o h:mm:ss."""
+    if seconds is None:
+        return None
+    s = int(round(seconds))
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _dist_time_series(details: dict) -> tuple[list, list]:
+    """(distancia acumulada en m, tiempo en s) de get_activity_details.
+
+    Tiempo: cronómetro (sumDuration, sin auto-pausa); si no está, tiempo transcurrido o la
+    marca de tiempo. Solo pares numéricos, con tiempo y distancia que no retroceden."""
+    descs = details.get("metricDescriptors") or []
+    rows = details.get("activityDetailMetrics") or []
+    idx = {(d.get("key") or "").lower(): d.get("metricsIndex") for d in descs
+           if d.get("key") and d.get("metricsIndex") is not None}
+    di = idx.get("sumdistance")
+    ti = next((idx[k] for k in ("sumduration", "sumelapsedduration") if k in idx), None)
+    scale = 1.0
+    if ti is None and "directtimestamp" in idx:
+        ti, scale = idx["directtimestamp"], 1000.0
+    if di is None or ti is None:
+        return [], []
+    dist, tim = [], []
+    for r in rows:
+        m = r.get("metrics") or []
+        dv = m[di] if di < len(m) else None
+        tv = m[ti] if ti < len(m) else None
+        if not isinstance(dv, (int, float)) or not isinstance(tv, (int, float)):
+            continue
+        if isinstance(dv, bool) or isinstance(tv, bool):
+            continue
+        tv = tv / scale
+        if dist and (dv < dist[-1] or tv <= tim[-1]):
+            continue
+        dist.append(float(dv))
+        tim.append(float(tv))
+    return dist, tim
+
+
+def _best_efforts(dist: list, tim: list, distances=EFFORT_DISTANCES) -> dict:
+    """Mejor tiempo (s) por distancia en una serie. dist en m (acumulada), tim en s.
+
+    Ventana deslizante: para cada inicio i se avanza j hasta cubrir la distancia y se
+    interpola el instante exacto en que se completa. Las ventanas con un salto del GPS o con
+    velocidad media imposible no cuentan."""
+    n = len(dist)
+    if n < 2:
+        return {}
+    bad = [0] * n          # bad[k] = 1 si el paso k-1 -> k es un salto del GPS
+    for k in range(1, n):
+        dt = tim[k] - tim[k - 1]
+        if dt <= 0 or (dist[k] - dist[k - 1]) / dt > EFFORT_MAX_STEP_MPS:
+            bad[k] = 1
+    pref = [0] * n
+    for k in range(1, n):
+        pref[k] = pref[k - 1] + bad[k]
+    best: dict[float, float] = {}
+    for meters, _label in distances:
+        if dist[-1] - dist[0] < meters:
+            continue
+        j, top = 1, None
+        for i in range(n - 1):
+            target = dist[i] + meters
+            if j <= i:
+                j = i + 1
+            while j < n and dist[j] < target:
+                j += 1
+            if j >= n:
+                break
+            if pref[j] - pref[i] > 0:
+                continue
+            d0, d1 = dist[j - 1], dist[j]
+            t0, t1 = tim[j - 1], tim[j]
+            frac = (target - d0) / (d1 - d0) if d1 > d0 else 1.0
+            secs = (t0 + frac * (t1 - t0)) - tim[i]
+            if secs <= 0 or meters / secs > EFFORT_MAX_AVG_MPS:
+                continue
+            if top is None or secs < top:
+                top = secs
+        if top is not None:
+            best[meters] = round(top, 1)
+    return best
+
+
+def _activity_best_efforts(aid: str) -> dict:
+    if aid in _effort_cache:
+        return _effort_cache[aid]
+    details = _call("get_activity_details", aid, 2000, 0) or {}
+    dist, tim = _dist_time_series(details)
+    bests = _best_efforts(dist, tim)
+    if len(_effort_cache) > 500:
+        _effort_cache.pop(next(iter(_effort_cache)))
+    _effort_cache[aid] = bests
+    return bests
+
+
+def _effort_row(meters: float, label: str, secs: float) -> dict:
+    return {"distance": label, "meters": meters, "time": _clock(secs),
+            "seconds": secs, "pace_min_km": _pace(meters / secs) if secs else None}
+
+
+def _is_race(a: dict) -> bool:
+    return ((a.get("eventType") or a.get("eventTypeDTO") or {}).get("typeKey") == "race")
+
+
+def _hard_label(a: dict) -> bool:
+    label = str(a.get("trainingEffectLabel") or "").upper()
+    ana = a.get("anaerobicTrainingEffect")
+    return (label in QUALITY_LABELS_HARD or label in QUALITY_LABELS_THRESHOLD
+            or label == "TEMPO" or (isinstance(ana, (int, float)) and ana >= 2.0))
+
+
+def _pick_effort_runs(acts: list, limit: int) -> list:
+    """Elige qué carreras leer cuando hay más que el límite: primero las competencias, luego
+    las sesiones duras (donde salen los mejores 400 m y 1 km), luego las de ritmo medio más
+    rápido y las más largas (medias y maratones), y al final las más recientes."""
+    chosen: list = []
+    seen: set = set()
+
+    def add(seq):
+        for a in seq:
+            aid = a.get("activityId")
+            if len(chosen) >= limit:
+                return
+            if aid not in seen:
+                seen.add(aid)
+                chosen.append(a)
+
+    add([a for a in acts if _is_race(a)])
+    add([a for a in acts if _hard_label(a)])
+    rest = [a for a in acts if a.get("activityId") not in seen]
+    add(sorted(rest, key=lambda a: -(a.get("averageSpeed") or 0))[: max(1, limit // 3)])
+    add(sorted(rest, key=lambda a: -(a.get("distance") or 0))[: max(1, limit // 6)])
+    add(sorted(acts, key=lambda a: str(a.get("startTimeLocal") or ""), reverse=True))
+    return chosen
+
+
+@_bg_tool(name="garmin_best_efforts",
+          annotations={"title": "Mejores segmentos de carrera", **_RO})
+def garmin_best_efforts(days: int = 180, activity_id: Optional[str] = None,
+                        include_treadmill: bool = False, max_activities: int = 40) -> dict:
+    """Mejores segmentos: tu tiempo más rápido en 400 m, 1 km, 1 milla, 3 km, 5 km, 10 km,
+    15 km, media maratón, 30 km y maratón dentro de cualquier tramo de tus carreras del
+    periodo (days: 14 a 730), con fecha y actividad, el top 3 por distancia (una marca por
+    actividad) y las últimas 6 semanas frente al resto. Con activity_id da los mejores
+    segmentos de esa sola carrera. La cinta queda fuera salvo include_treadmill=true (su
+    distancia sale del acelerómetro). Lee hasta max_activities carreras (5 a 80): primero
+    competencias y sesiones duras, luego las más rápidas y las más largas. Solo lectura.
+
+    Tiempo del cronómetro (la auto-pausa no cuenta; una parada sin auto-pausa sí). Distancia
+    del GPS del reloj: en pista o con edificios altos puede variar ±1-2 %. Garmin reduce la
+    serie a unos 2000 puntos, así que en 400 m el error típico es de 1-2 s.
+    """
+    try:
+        if activity_id:
+            aid = str(activity_id).strip()
+            if not aid.isdigit():
+                return {"error": "activity_id debe ser el número de la actividad."}
+            bests = _activity_best_efforts(aid)
+            rows = [_effort_row(m, lbl, bests[m]) for m, lbl in EFFORT_DISTANCES if m in bests]
+            return {"activity_id": aid, "best_efforts": rows,
+                    "note": (None if rows else
+                             "Sin serie de distancia y tiempo (¿cinta sin sensor o actividad "
+                             "sin GPS?) o la carrera fue más corta que 400 m.")}
+        days = max(14, min(int(days), 730))
+        max_activities = max(5, min(int(max_activities), 80))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=days)
+        recent_from = (end - timedelta(days=EFFORT_RECENT_DAYS)).isoformat()
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+                     "running") or []
+        types = POWER_RUN_TYPES + (("treadmill_running", "indoor_running")
+                                   if include_treadmill else ())
+        runs = [a for a in acts
+                if ((a.get("activityType") or {}).get("typeKey")) in types
+                and (a.get("distance") or 0) >= 400]
+        considered = len(runs)
+        chosen = _pick_effort_runs(runs, max_activities)
+        per_dist: dict[float, list] = {}
+        best_recent: dict[float, float] = {}
+        best_prev: dict[float, float] = {}
+        errors = 0
+        for a in chosen:
+            aid = str(a.get("activityId"))
+            try:
+                bests = _activity_best_efforts(aid)
+            except Exception:  # noqa: BLE001
+                errors += 1
+                continue
+            day = str(a.get("startTimeLocal") or "")[:10]
+            for m, secs in bests.items():
+                per_dist.setdefault(m, []).append(
+                    {"seconds": secs, "date": day, "activity_id": aid,
+                     "name": a.get("activityName"), "race": _is_race(a)})
+                bucket = best_recent if day >= recent_from else best_prev
+                bucket[m] = min(bucket.get(m, secs), secs)
+        table = []
+        for m, lbl in EFFORT_DISTANCES:
+            rows = sorted(per_dist.get(m, []), key=lambda r: r["seconds"])
+            if not rows:
+                continue
+            top = [{**_effort_row(m, lbl, r["seconds"]),
+                    **{k: r[k] for k in ("date", "activity_id", "name", "race")}}
+                   for r in rows[:3]]
+            r, p = best_recent.get(m), best_prev.get(m)
+            table.append({**top[0], "top_3": top[1:],
+                          "last_6_weeks": _clock(r), "before": _clock(p),
+                          "change_s": round(r - p, 1) if r and p else None})
+        out = {"period": {"start": start.isoformat(), "end": end.isoformat()},
+               "runs_in_period": considered, "runs_analyzed": len(chosen) - errors,
+               "best_efforts": table,
+               "note": ("Tramos más rápidos dentro de tus carreras, no tiempos oficiales. "
+                        "change_s negativo = más rápido en las últimas 6 semanas. Cuestas, "
+                        "viento, calor y altitud cambian el tiempo; compara en terreno parecido. "
+                        "Garmin guarda sus propios récords en garmin_get_personal_records.")}
+        if considered > len(chosen):
+            out["limit_note"] = (f"Se leyeron {len(chosen)} de {considered} carreras "
+                                 "(competencias, sesiones duras, las más rápidas y las más "
+                                 "largas primero); sube max_activities para incluir más.")
+        if errors:
+            out["errors"] = errors
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
+# Herramientas — sesiones de calidad y distribución de la intensidad (LECTURA)
+# --------------------------------------------------------------------------- #
+# Clasifica cada carrera del periodo con lo que Garmin ya calcula en la lista de actividades
+# (sin leer series): beneficio principal del Training Effect, efecto anaeróbico, tiempo en
+# tus 5 zonas de FC de Garmin, duración, distancia y si la marcaste como competencia. Orden de
+# prioridad: competencia > intervalos > umbral > tempo > suave; "larga" va aparte (una larga
+# con tramos a ritmo cuenta también como calidad). Distribución de la intensidad en 3
+# bandas: suave = Z1-Z2, moderada = Z3, dura = Z4-Z5 (aproximación del modelo de 3 zonas de
+# Seiler, 2010; Stöggl y Sperlich, 2014). Referencia: 1-2 sesiones duras por semana en
+# corredores recreativos y 2-3 en entrenados, con ~80 % del tiempo en suave.
+QUALITY_LABELS_HARD = ("VO2MAX", "ANAEROBIC_CAPACITY", "ANAEROBIC", "SPRINT")
+QUALITY_LABELS_THRESHOLD = ("LACTATE_THRESHOLD", "THRESHOLD")
+QUALITY_Z5_MIN = 5.0          # min en Z5 que bastan para "intervalos"
+QUALITY_Z4_MIN = 15.0         # min en Z4-Z5 que bastan para "umbral"
+QUALITY_Z3_MIN = 25.0         # min en Z3-Z5 que bastan para "tempo"
+LONG_RUN_MIN = 90.0           # una carrera de 90 min o más es "larga"
+LONG_RUN_REL_MIN = 70.0       # o de 70 min y 1,4 veces tu distancia mediana del periodo
+LONG_RUN_REL = 1.4
+QUALITY_KINDS = ("competencia", "intervalos", "umbral", "tempo")
+
+
+def _zone_minutes(a: dict) -> Optional[list]:
+    """Minutos en Z1..Z5 (zonas de FC de Garmin) o None si la actividad no los trae."""
+    vals = [a.get(f"hrTimeInZone_{k}") for k in range(1, 6)]
+    if not any(isinstance(v, (int, float)) and v > 0 for v in vals):
+        return None
+    return [round((v or 0) / 60.0, 1) if isinstance(v, (int, float)) else 0.0 for v in vals]
+
+
+def _classify_run(a: dict, median_km: Optional[float]) -> dict:
+    """Tipo de sesión de una carrera de la lista de actividades, con el motivo."""
+    label = str(a.get("trainingEffectLabel") or "").upper()
+    ana = a.get("anaerobicTrainingEffect")
+    ana = ana if isinstance(ana, (int, float)) and not isinstance(ana, bool) else None
+    z = _zone_minutes(a)
+    mins = (a.get("duration") or 0) / 60.0
+    km = (a.get("distance") or 0) / 1000.0
+    z5 = z[4] if z else 0.0
+    z45 = (z[3] + z[4]) if z else 0.0
+    z345 = (z[2] + z[3] + z[4]) if z else 0.0
+    if _is_race(a):
+        kind, why = "competencia", "marcada como competencia"
+    elif label in QUALITY_LABELS_HARD or (ana is not None and ana >= 2.0) or z5 >= QUALITY_Z5_MIN:
+        kind = "intervalos"
+        why = (f"beneficio {label}" if label in QUALITY_LABELS_HARD
+               else f"efecto anaeróbico {ana}" if ana is not None and ana >= 2.0
+               else f"{z5:.0f} min en Z5")
+    elif label in QUALITY_LABELS_THRESHOLD or z45 >= QUALITY_Z4_MIN:
+        kind = "umbral"
+        why = (f"beneficio {label}" if label in QUALITY_LABELS_THRESHOLD
+               else f"{z45:.0f} min en Z4-Z5")
+    elif label == "TEMPO" or z345 >= QUALITY_Z3_MIN:
+        kind = "tempo"
+        why = "beneficio TEMPO" if label == "TEMPO" else f"{z345:.0f} min en Z3-Z5"
+    else:
+        kind = "suave"
+        why = f"beneficio {label}" if label else "sin tiempo relevante en Z3-Z5"
+    long_run = mins >= LONG_RUN_MIN or (
+        median_km is not None and mins >= LONG_RUN_REL_MIN and km >= LONG_RUN_REL * median_km)
+    return {"kind": kind, "long_run": long_run, "why": why, "zones_min": z,
+            "quality": kind in QUALITY_KINDS}
+
+
+def _quality_runs(acts: list) -> list[dict]:
+    kms = sorted((a.get("distance") or 0) / 1000.0 for a in acts if a.get("distance"))
+    median_km = kms[len(kms) // 2] if kms else None
+    out = []
+    for a in acts:
+        c = _classify_run(a, median_km)
+        out.append({"date": str(a.get("startTimeLocal") or "")[:10],
+                    "activity_id": a.get("activityId"), "name": a.get("activityName"),
+                    "distance_km": round((a.get("distance") or 0) / 1000.0, 2),
+                    "duration_min": round((a.get("duration") or 0) / 60.0, 1),
+                    "avg_pace_min_km": _pace(a.get("averageSpeed")),
+                    "avg_hr": a.get("averageHR"),
+                    "training_load": a.get("activityTrainingLoad"), **c})
+    out.sort(key=lambda r: r["date"])
+    return out
+
+
+def _intensity_split(rows: list) -> Optional[dict]:
+    easy = mod = hard = 0.0
+    for r in rows:
+        z = r.get("zones_min")
+        if z:
+            easy += z[0] + z[1]
+            mod += z[2]
+            hard += z[3] + z[4]
+    total = easy + mod + hard
+    if total <= 0:
+        return None
+    return {"easy_pct": round(easy / total * 100), "moderate_pct": round(mod / total * 100),
+            "hard_pct": round(hard / total * 100), "minutes_with_hr": round(total)}
+
+
+def _quality_weeks(rows: list) -> list[dict]:
+    weeks: dict[str, list] = {}
+    for r in rows:
+        try:
+            d = _date.fromisoformat(r["date"])
+        except ValueError:
+            continue
+        monday = (d - timedelta(days=d.weekday())).isoformat()
+        weeks.setdefault(monday, []).append(r)
+    out = []
+    for monday in sorted(weeks):
+        rs = weeks[monday]
+        kinds: dict[str, int] = {}
+        for r in rs:
+            if r["quality"]:
+                kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+        out.append({"week_of": monday, "runs": len(rs),
+                    "km": round(sum(r["distance_km"] for r in rs), 1),
+                    "quality_sessions": sum(r["quality"] for r in rs),
+                    "by_kind": kinds, "long_runs": sum(r["long_run"] for r in rs),
+                    "intensity": _intensity_split(rs)})
+    return out
+
+
+def _hard_days(rows: list) -> list[str]:
+    """Fechas con una sesión de calidad o una larga (varias carreras el mismo día = un día)."""
+    return sorted({r["date"] for r in rows if r["quality"] or r["long_run"]})
+
+
+def _back_to_back(days: list[str]) -> list[list[str]]:
+    out = []
+    for a, b in zip(days, days[1:]):
+        try:
+            if (_date.fromisoformat(b) - _date.fromisoformat(a)).days == 1:
+                out.append([a, b])
+        except ValueError:
+            continue
+    return out
+
+
+@mcp.tool(name="garmin_quality_sessions",
+          annotations={"title": "Sesiones de calidad", **_RO})
+def garmin_quality_sessions(weeks: int = 8, include_easy: bool = False) -> dict:
+    """Sesiones de calidad: clasifica tus carreras de las últimas weeks semanas (2 a 26) en
+    competencia, intervalos, umbral, tempo o suave, y marca las largas, con el motivo de cada
+    una (beneficio del Training Effect, efecto anaeróbico o minutos en tus zonas de FC de
+    Garmin). Resume por semana: carreras, km, sesiones de calidad por tipo, largas y
+    distribución de la intensidad (suave Z1-Z2, moderada Z3, dura Z4-Z5); y avisa de días
+    duros seguidos y de cuántos días van desde la última sesión de calidad. La lista detallada
+    trae solo calidad y largas salvo include_easy=true. Solo lectura.
+
+    Referencia (no regla): 1-2 sesiones duras por semana en corredores recreativos y 2-3 en
+    entrenados, con ~80 % del tiempo en suave (Seiler 2010; Stöggl y Sperlich 2014). Las 5
+    zonas de Garmin llevadas a 3 bandas son una aproximación.
+    """
+    try:
+        weeks = max(2, min(int(weeks), 26))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=end.weekday()) - timedelta(weeks=weeks - 1)
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+                     "running") or []
+        acts = [a for a in acts if (a.get("distance") or 0) > 0 or (a.get("duration") or 0) > 0]
+        rows = _quality_runs(acts)
+        hard = _hard_days(rows)
+        last_q = max((r["date"] for r in rows if r["quality"]), default=None)
+        n_weeks = max(1, weeks)
+        out = {"period": {"start": start.isoformat(), "end": end.isoformat(), "weeks": weeks},
+               "runs": len(rows),
+               "quality_sessions": sum(r["quality"] for r in rows),
+               "quality_per_week": round(sum(r["quality"] for r in rows) / n_weeks, 1),
+               "long_runs": sum(r["long_run"] for r in rows),
+               "intensity": _intensity_split(rows),
+               "weeks": _quality_weeks(rows),
+               "back_to_back_hard_days": _back_to_back(hard),
+               "last_quality_session": last_q,
+               "days_since_quality": ((end - _date.fromisoformat(last_q)).days
+                                      if last_q else None),
+               "sessions": [{k: v for k, v in r.items() if k != "quality"}
+                            for r in rows if include_easy or r["quality"] or r["long_run"]],
+               "note": ("Clasificación automática con datos de Garmin, no con el plan: una "
+                        "sesión con cuestas o calor puede subir de tipo. Referencia: 1-2 "
+                        "sesiones duras por semana (recreativo) o 2-3 (entrenado) y ~80 % del "
+                        "tiempo en suave (Seiler 2010; "
+                        "Stöggl y Sperlich 2014). Las zonas de 5 a 3 bandas son una "
+                        "aproximación. Indicador de entrenamiento, no un dispositivo médico.")}
+        if not any(r.get("zones_min") for r in rows):
+            out["zones_note"] = ("Garmin no trajo tiempo en zonas en la lista de actividades; "
+                                 "la clasificación usa solo el Training Effect.")
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
 # Herramientas — DFA α1 de la VFC durante la sesión (LECTURA)
 # --------------------------------------------------------------------------- #
 # DFA α1 (análisis de fluctuación sin tendencia, escala corta 4-16 latidos) sobre los

@@ -4,6 +4,35 @@
   "properties": {},
   "type": "object"
  },
+ "garmin_best_efforts": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "days": {
+    "default": 180,
+    "type": "integer"
+   },
+   "include_treadmill": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_activities": {
+    "default": 40,
+    "type": "integer"
+   }
+  },
+  "type": "object"
+ },
  "garmin_compare_activities": {
   "additionalProperties": false,
   "properties": {
@@ -1008,6 +1037,20 @@
    },
    "max_activities": {
     "default": 30,
+    "type": "integer"
+   }
+  },
+  "type": "object"
+ },
+ "garmin_quality_sessions": {
+  "additionalProperties": false,
+  "properties": {
+   "include_easy": {
+    "default": false,
+    "type": "boolean"
+   },
+   "weeks": {
+    "default": 8,
     "type": "integer"
    }
   },
