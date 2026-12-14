@@ -102,3 +102,40 @@ def test_chat_result_is_an_image(m, garmin_maps):
     res = asyncio.run(run())
     kinds = [type(x).__name__ for x in res.content]
     assert kinds[0] == "ImageContent" and "TextContent" in kinds
+
+
+def test_tiles_leave_title_and_legend_bands_free(m, garmin_maps):
+    """Los cuadros no tapan el título ni la leyenda (franjas de 70 px arriba y abajo)."""
+    import io
+    from PIL import Image
+    out = m.garmin_map_tiles(include_png=True)
+    img = Image.open(io.BytesIO(base64.b64decode(out["png_base64"]))).convert("RGB")
+    tile_colours = {(60, 150, 120), (232, 143, 60)}
+    for y in list(range(0, 66)) + list(range(img.height - 66, img.height)):
+        row = {img.getpixel((x, y)) for x in range(0, img.width, 4)}
+        assert not row & tile_colours, y
+
+
+def test_tiles_new_counts_flagged_provisional_while_runs_pending(m, garmin_maps):
+    partial = m.garmin_map_tiles(include_png=True, max_new_activities=10)
+    assert partial["runs_pending"] == 2 and partial["counts_complete"] is False
+    assert "provisionales" in partial["note"]
+    full = m.garmin_map_tiles(include_png=True)
+    assert full["runs_pending"] == 0 and full["counts_complete"] is True
+
+
+def test_route_colour_runs_are_joined(m, garmin_maps, monkeypatch):
+    """Tramos seguidos del mismo color se trazan como una sola línea, no segmento a segmento."""
+    from PIL import ImageDraw
+    calls = []
+    orig = ImageDraw.ImageDraw.line
+
+    def spy(self, xy, *a, **k):
+        if k.get("width") == 14:             # solo los trazos de la ruta (7 px x 2)
+            calls.append(len(xy))
+        return orig(self, xy, *a, **k)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "line", spy)
+    out = m.garmin_route_map(activity_id="503", include_png=True)
+    assert out["color_by"] == "hr_zone"
+    assert calls and max(calls) > 2          # al menos un tramo de varios puntos
+    assert len(calls) < 400                  # muchos menos trazos que segmentos (~800)

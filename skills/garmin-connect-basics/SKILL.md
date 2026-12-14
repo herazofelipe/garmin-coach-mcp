@@ -74,7 +74,8 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - Maps: `garmin_map_tiles` (tiles, max square, max cluster), `garmin_route_map` (one run
   coloured by HR zone or pace, or all runs overlaid), `garmin_poster` (a year of run shapes).
   No base map or coordinates; first and last 300 m of each route are cut. Never repeat
-  coordinates or addresses.
+  coordinates or addresses. While `counts_complete` is false, call `garmin_map_tiles` again:
+  the new-tile counts are provisional until every run has been read.
 - Form and fatigue: `garmin_fitness_monitor`. Volume: `garmin_running_volume` (rolling km and
   year comparison).
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);

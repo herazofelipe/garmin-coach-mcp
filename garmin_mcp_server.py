@@ -6927,9 +6927,10 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
         xs = [x for x, _ in area_tiles]
         ys = [y for _, y in area_tiles]
         nx, ny = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
-        cell = max(2, min((W - 60) // nx, (H - 60) // ny))
+        top, bottom = 70, 70           # franjas libres para el título y la leyenda
+        cell = max(2, min((W - 60) // nx, (H - top - bottom) // ny))
         ox = (W - nx * cell) // 2 - min(xs) * cell
-        oy = (H - ny * cell) // 2 - min(ys) * cell
+        oy = top + (H - top - bottom - ny * cell) // 2 - min(ys) * cell
         img = PILImage.new("RGB", (W, H), _MAP_BG)
         dr = ImageDraw.Draw(img)
         for (x, y) in area_tiles:
@@ -6951,11 +6952,14 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
                 "new_this_year": len(all_t - beforeyr),
                 "max_square": side, "max_cluster": len(cluster),
                 "runs_with_gps": len(loaded), "runs_in_period": len(runs),
-                "runs_pending": pending, "runs_outside_main_area_in_image": outside,
+                "runs_pending": pending, "counts_complete": pending == 0,
+                "runs_outside_main_area_in_image": outside,
                 "note": ("Cuadros de zoom 14 (unos 2,4 km de lado), como VeloViewer. La imagen "
                          "muestra tu zona habitual sin mapa de fondo; los conteos usan todas "
-                         "las carreras leídas. " + (f"Faltan {pending} carreras por leer: se "
-                         "suman en la siguiente llamada." if pending else ""))}
+                         "las carreras leídas. " + (f"Faltan {pending} carreras por leer (se "
+                         "suman en la siguiente llamada): hasta entonces los cuadros nuevos "
+                         "del mes y del año son provisionales, porque una carrera vieja aún "
+                         "sin leer puede haber pisado ese cuadro antes." if pending else ""))}
         if errors:
             info["errors"] = errors
         return _image_result(_png(img), info, include_png)
@@ -7019,6 +7023,9 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
             img = PILImage.new("RGB", (W * S, W * S), _MAP_BG)
             dr = ImageDraw.Draw(img)
             counts = [0] * 5
+            # Tramos seguidos del mismo color van en una sola línea con uniones redondeadas y
+            # un punto en cada extremo: trazar segmento por segmento deja bordes dentados.
+            runs: list[tuple[tuple, list]] = []
             for a, b in zip(pts, pts[1:]):
                 if mode == "hr_zone":
                     hr = b["hr"] or a["hr"]
@@ -7029,8 +7036,16 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
                 else:
                     sp = b["speed"] or a["speed"] or lo_s
                     col = _lerp_rgb(_PACE_RGB, (sp - lo_s) / max(hi_s - lo_s, 1e-6))
-                dr.line([fr.xy(a["lat"], a["lon"]), fr.xy(b["lat"], b["lon"])],
-                        fill=col, width=7 * S, joint="curve")
+                xy_a, xy_b = fr.xy(a["lat"], a["lon"]), fr.xy(b["lat"], b["lon"])
+                if runs and runs[-1][0] == col:
+                    runs[-1][1].append(xy_b)
+                else:
+                    runs.append((col, [xy_a, xy_b]))
+            lw = 7 * S
+            for col, line in runs:
+                dr.line(line, fill=col, width=lw, joint="curve")
+                for x, y in (line[0], line[-1]):
+                    dr.ellipse([x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2], fill=col)
             img = img.resize((W, W), PILImage.Resampling.LANCZOS)
             dr = ImageDraw.Draw(img)
             if mode == "hr_zone":
