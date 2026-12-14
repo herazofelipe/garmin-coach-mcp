@@ -1,6 +1,8 @@
 """Effective VO2max, fitness monitor and running volume. Garmin is never contacted."""
 from datetime import date, timedelta
 
+import math
+
 import pytest
 
 
@@ -63,7 +65,14 @@ def test_vo2_tool(m, fake_garmin):
     assert out["vo2max_eff_now"] and out["garmin_vo2max_latest"] == 48
     p5 = out["race_predictions"][0]
     assert p5["distance"] == "5 km" and p5["seconds"] > 0
-    assert m._vdot_from_race(5000, p5["seconds"]) == pytest.approx(out["vo2max_eff_now"], abs=0.1)
+    assert m._vdot_from_race(5000, p5["seconds_without_shape"]) == pytest.approx(
+        out["vo2max_eff_now"], abs=0.1)
+    # Poco volumen: la forma de maratón baja la predicción, mucho más en maratón que en 5 km.
+    assert out["marathon_shape"]["percent"] < 20
+    mar = out["race_predictions"][3]
+    assert mar["required_shape_pct"] == 100 and mar["vo2_factor"] < p5["vo2_factor"] <= 1
+    assert mar["seconds"] > mar["seconds_without_shape"]
+    assert p5["seconds"] >= p5["seconds_without_shape"]
     run2 = next(r for r in out["runs"] if r["activity_id"] == "2")
     assert run2["grade_adjusted"] is True
 
@@ -140,3 +149,28 @@ def test_volume_tool(m, fake_garmin, monkeypatch):
     assert out["this_year_vs_last_to_date_km"] == 25
     assert y[2026]["cumulative_weekly"][-1]["km"] == 30
     assert len(out["last_12_weeks"]) == 12 and out["last_12_weeks"][-1]["km"] == 10
+
+
+def test_shape_factor_like_runalyze(m):
+    assert m._shape_factor(42.195, 100) == pytest.approx(1.0, abs=0.01)
+    assert m._shape_factor(42.195, 28) == pytest.approx(0.6 + 0.4 * 0.28, abs=0.01)
+    assert m._shape_factor(21.0975, 0) == pytest.approx(0.6 + 0.4 * (1 - 0.425), abs=0.01)
+    assert m._shape_factor(10, 50) == 1.0                    # 10 km pide ~17 %
+    assert m._shape_factor(100, 0) == pytest.approx(0.6)     # nunca baja de 0,6
+
+
+def test_marathon_shape_week_and_long_parts(m):
+    end = date(2026, 12, 14)
+    d = lambda k: (end - timedelta(days=k)).isoformat()
+    target_week = 45 ** 1.135                                # ~75 km por semana con VO2 45
+    daily = [_run(d(k), 60, target_week / 7, 140, 100 + k) for k in range(182)]
+    shape = m._marathon_shape(daily, 45, end)
+    assert shape["target_week_km"] == 75 and shape["target_long_run_km"] == 29
+    assert shape["week_part_pct"] == pytest.approx(100, abs=1)
+    assert shape["long_part_pct"] == 0 and shape["long_runs_70d"] == 0
+    longs = [_run(d(k), 170, math.log(45 / 4) * 12, 140, 900 + k) for k in range(0, 70, 7)]
+    shape2 = m._marathon_shape(longs, 45, end)
+    # 10 tiradas de la distancia de referencia: 2·10 - 2/70·(0+7+…+63) = 11 puntos -> 110 %.
+    assert shape2["long_part_pct"] == pytest.approx(110, abs=1)
+    old = [_run(d(200), 60, 30, 140, 1)]                     # fuera de las dos ventanas
+    assert m._marathon_shape(old, 45, end)["percent"] == 0

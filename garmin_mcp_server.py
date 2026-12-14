@@ -6265,6 +6265,11 @@ def garmin_quality_sessions(weeks: int = 8, include_easy: bool = False) -> dict:
 # su VO2max efectivo), como el factor de corrección de Runalyze; sin ellas el factor es 1.
 # Predicción: el tiempo t en que VO2 del ritmo = VDOT · %sostenible(t), con
 #   %sostenible(t) = 0,8 + 0,1894393·e^(-0,012778·t) + 0,2989558·e^(-0,1932605·t)  (t en min).
+# Forma de maratón (como Runalyze, BasicEndurance.php y Prognosis/VO2max.php): km por semana de
+# los últimos 182 días frente a VO2^1,135, y tiradas largas de más de 13 km de los últimos 70
+# días (puntos = (2 - 2·días/70)·((km - 13) / (12·ln(VO2/4) - 13))²), ponderados 0,67 y 0,33.
+# Cada distancia pide distancia_km^1,23 % (maratón 100 %, media 42,5 %); si falta, la
+# predicción usa VO2 · min(1; 0,6 + 0,4·max(0; 1 - (pedida - forma)/100)).
 VO2_MIN_MIN = 20.0          # carreras de 20 min o más
 VO2_MIN_HR_PCT = 65.0       # con FC media de al menos el 65 % de la máxima (por debajo Swain
                             # exagera el VO2max)
@@ -6272,6 +6277,50 @@ VO2_SHAPE_DAYS = 30
 VO2_RANGE = (20.0, 90.0)    # fuera de esto es un error de datos
 RACE_DISTANCES = ((5000, "5 km"), (10000, "10 km"), (21097.5, "Media maratón"),
                   (42195, "Maratón"))
+
+
+SHAPE_WEEK_DAYS = 182
+SHAPE_LONG_DAYS = 70
+SHAPE_LONG_MIN_KM = 13.0
+SHAPE_W_WEEK, SHAPE_W_LONG = 0.67, 0.33
+
+
+def _marathon_shape(acts: list, vo2: float, end: _date) -> dict:
+    """Forma de maratón de Runalyze (%) con las carreras de `acts` (cinta incluida)."""
+    v = max(float(vo2), 25.0)
+    target_week = v ** 1.135
+    target_long = math.log(v / 4) * 12                 # km de la tirada larga de referencia
+    tl = target_long - SHAPE_LONG_MIN_KM
+    km, pts, longs = 0.0, 0.0, 0
+    for a in acts:
+        kind = (a.get("activityType") or {}).get("typeKey") or ""
+        if "run" not in kind:
+            continue
+        try:
+            day = _date.fromisoformat(str(a.get("startTimeLocal") or "")[:10])
+        except ValueError:
+            continue
+        ago = (end - day).days
+        dist = (a.get("distance") or 0) / 1000.0
+        if ago < 0:
+            continue
+        if ago < SHAPE_WEEK_DAYS:
+            km += dist
+        if ago < SHAPE_LONG_DAYS and dist > SHAPE_LONG_MIN_KM:
+            longs += 1
+            pts += (2 - 2 / SHAPE_LONG_DAYS * ago) * (dist - SHAPE_LONG_MIN_KM) ** 2 / tl ** 2
+    week_pct = km * 7 / SHAPE_WEEK_DAYS / target_week
+    long_pct = pts * 7 / SHAPE_LONG_DAYS
+    return {"percent": round(100 * (SHAPE_W_WEEK * week_pct + SHAPE_W_LONG * long_pct)),
+            "week_km_avg": round(km * 7 / SHAPE_WEEK_DAYS, 1),
+            "target_week_km": round(target_week), "long_runs_70d": longs,
+            "target_long_run_km": round(target_long),
+            "week_part_pct": round(100 * week_pct), "long_part_pct": round(100 * long_pct)}
+
+
+def _shape_factor(distance_km: float, shape_pct: float) -> float:
+    required = distance_km ** 1.23
+    return min(1.0, 0.6 + 0.4 * max(0.0, 1 - (required - shape_pct) / 100.0))
 
 
 def _vo2_of_speed(v_m_min: float) -> float:
@@ -6384,14 +6433,14 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
     """VO2max efectivo (como Runalyze): uno por carrera con su ritmo ajustado por pendiente y
     su FC media frente a tu FC máxima de Garmin, tu forma actual (media de 30 días ponderada
     por duración), su tendencia semanal en el periodo (days: 42 a 730), el VO2max de Garmin
-    para comparar y la predicción de 5 km, 10 km, media y maratón. Si marcaste competencias
-    en Garmin, se calibra con la mejor. Solo carreras de 20 min o más con FC media de al
+    para comparar y la predicción de 5 km, 10 km, media y maratón, corregida como Runalyze
+    con tu forma de maratón (km por semana de 6 meses y tiradas largas de 10 semanas; también
+    la predicción sin corregir). Si marcaste competencias en Garmin, se calibra con la mejor. Solo carreras de 20 min o más con FC media de al
     menos el 65 % de la máxima; la cinta queda fuera. Solo lectura.
 
     Fórmulas de Daniels y Gilbert (1979) y Swain (1994). El calor, la deshidratación y la
     altitud suben la FC y bajan el valor: compara contigo mismo en condiciones parecidas. La
-    predicción vale para la altitud a la que entrenas; la de maratón supone que entrenaste el
-    volumen para correrla.
+    predicción vale para la altitud a la que entrenas.
     """
     try:
         days = max(42, min(int(days), 730))
@@ -6401,9 +6450,12 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
         if not max_hr:
             return {"error": "No encontré tu FC máxima en las zonas de Garmin; sin ella no se "
                              "puede calcular el VO2max efectivo."}
-        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+        fetch_from = min(start, end - timedelta(days=SHAPE_WEEK_DAYS))   # forma de maratón
+        acts = _call("get_activities_by_date", fetch_from.isoformat(), end.isoformat(),
                      "running") or []
-        rows = _vo2_rows(acts, max_hr)
+        rows = _vo2_rows([a for a in acts
+                          if str(a.get("startTimeLocal") or "")[:10] >= start.isoformat()],
+                         max_hr)
         cal = _race_factor(rows)
         factor = cal["factor"] if cal else 1.0
         shape_raw = _shape(rows, end)
@@ -6420,11 +6472,17 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
                           "garmin_vo2max": garmin[-1] if garmin else None})
             d -= timedelta(days=7)
         trend.reverse()
+        mshape = _marathon_shape(acts, shape, end) if shape else None
         preds = []
         for meters, label in RACE_DISTANCES:
-            secs = _race_time(shape, meters) if shape else None
+            raw = _race_time(shape, meters) if shape else None
+            f = _shape_factor(meters / 1000, mshape["percent"]) if mshape else 1.0
+            secs = _race_time(shape * f, meters) if shape else None
             preds.append({"distance": label, "time": _clock(secs), "seconds": secs,
-                          "pace_min_km": _pace(meters / secs) if secs else None})
+                          "pace_min_km": _pace(meters / secs) if secs else None,
+                          "required_shape_pct": round((meters / 1000) ** 1.23),
+                          "vo2_factor": round(f, 3),
+                          "time_without_shape": _clock(raw), "seconds_without_shape": raw})
         in_period = [r for r in rows if r["date"] >= period_start.isoformat()]
         return {"period": {"start": period_start.isoformat(), "end": end.isoformat()},
                 "max_hr": max_hr, "max_hr_source": hr_src,
@@ -6435,6 +6493,7 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
                     "competencia (garmin_update_activity) para calibrar.")},
                 "garmin_vo2max_latest": next((r["garmin_vo2max"] for r in reversed(rows)
                                               if r["garmin_vo2max"]), None),
+                "marathon_shape": mshape,
                 "race_predictions": preds,
                 "weekly_trend": trend,
                 "runs": [{k: v for k, v in r.items() if k not in ("distance_m", "duration_s")}
@@ -6443,8 +6502,11 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
                          "(Daniels y Gilbert 1979; Swain 1994), como Runalyze. Calor, "
                          "deshidratación, fatiga y altitud suben la FC y bajan el valor: mira "
                          "la tendencia, no una carrera suelta. La predicción vale para la "
-                         "altitud a la que entrenas; la de maratón supone el volumen para "
-                         "correrla. Indicador de entrenamiento, no un dispositivo médico.")}
+                         "altitud a la que entrenas y, como en Runalyze, se corrige con tu "
+                         "forma de maratón (km por semana y tiradas largas): cada distancia "
+                         "pide distancia^1,23 % (media 42,5 %, maratón 100 %); "
+                         "time_without_shape es la predicción sin esa corrección. Indicador "
+                         "de entrenamiento, no un dispositivo médico.")}
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
