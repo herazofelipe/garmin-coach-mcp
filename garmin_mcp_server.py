@@ -1154,7 +1154,8 @@ def _om_get(url: str, params: dict) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def _om_fetch(lat: float, lon: float, t0: float, t1: float) -> tuple[dict, str]:
+def _om_fetch(lat: float, lon: float, t0: float, t1: float,
+              hourly: tuple = OM_HOURLY) -> tuple[dict, str]:
     """Pide la serie horaria a Open-Meteo. Devuelve (json, endpoint usado)."""
     d0 = datetime.fromtimestamp(t0, timezone.utc).date()
     d1 = datetime.fromtimestamp(t1, timezone.utc).date()
@@ -1162,7 +1163,7 @@ def _om_fetch(lat: float, lon: float, t0: float, t1: float) -> tuple[dict, str]:
     # 2 decimales (~1 km): suficiente para el clima (rejilla de 1-11 km) y no revela
     # a Open-Meteo el punto exacto de salida (a menudo la casa).
     base = {"latitude": round(lat, 2), "longitude": round(lon, 2),
-            "hourly": ",".join(OM_HOURLY), "timezone": "GMT",
+            "hourly": ",".join(hourly), "timezone": "GMT",
             "timeformat": "unixtime", "wind_speed_unit": "kmh"}
 
     def forecast() -> dict:
@@ -6512,6 +6513,358 @@ def garmin_effective_vo2max(days: int = 180) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Herramientas — viento y clima por km, y plan frente a lo hecho (LECTURA)
+# --------------------------------------------------------------------------- #
+# Viento por km: la serie GPS de la carrera se corta en kilómetros; en cada uno, el rumbo de
+# cada tramo se compara con el viento horario de Open-Meteo (a 10 m, en el centro del
+# recorrido redondeado a ~1 km) para sacar viento de frente (+) o a favor (−) y lateral,
+# ponderados por la longitud de cada tramo, más temperatura, humedad y punto de rocío a esa
+# hora. La respuesta no lleva coordenadas. El viento a la altura del corredor es menor que a
+# 10 m (en ciudad, más o menos la mitad o dos tercios).
+RUN_WX_HOURLY = ("temperature_2m", "relative_humidity_2m", "dew_point_2m",
+                 "apparent_temperature", "wind_speed_10m", "wind_direction_10m",
+                 "wind_gusts_10m")
+HEADWIND_FLAG_KMH = 10.0
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Rumbo de 1 a 2 en grados (0 = norte, 90 = este)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360) % 360
+
+
+def _wind_parts(heading: float, wind_from: float, speed: float) -> tuple[float, float]:
+    """(de frente, lateral) en km/h para un rumbo; de frente < 0 es viento a favor."""
+    rel = math.radians(wind_from - heading)        # 0 = el viento viene de donde vas
+    return speed * math.cos(rel), abs(speed * math.sin(rel))
+
+
+def _hourly_at(h: dict, key: str, epoch: float) -> Optional[float]:
+    """Valor horario interpolado linealmente en `epoch` (dirección: por vectores)."""
+    times, vals = h.get("time") or [], h.get(key) or []
+    if not times or not vals:
+        return None
+    if epoch <= times[0] or epoch >= times[-1]:
+        i = 0 if epoch <= times[0] else len(times) - 1
+        return vals[i] if i < len(vals) and abs(times[i] - epoch) <= 3600 else None
+    j = next(k for k in range(1, len(times)) if times[k] >= epoch)
+    a, b = vals[j - 1], vals[j]
+    if a is None or b is None:
+        return a if b is None else b
+    f = (epoch - times[j - 1]) / max(times[j] - times[j - 1], 1)
+    if key == "wind_direction_10m":
+        x = (1 - f) * math.cos(math.radians(a)) + f * math.cos(math.radians(b))
+        y = (1 - f) * math.sin(math.radians(a)) + f * math.sin(math.radians(b))
+        return round((math.degrees(math.atan2(y, x)) + 360) % 360)
+    return round(a + (b - a) * f, 1)
+
+
+def _km_splits_with_heading(pts: list) -> list[dict]:
+    """Corta la serie (lat, lon, ts, hr, dist) en kilómetros con los tramos de cada uno."""
+    out, cur, cum = [], None, 0.0
+    for a, b in zip(pts, pts[1:]):
+        d = _haversine_km(a["lat"], a["lon"], b["lat"], b["lon"]) * 1000
+        if d <= 0 or d > 200:                       # muestra repetida o salto del GPS
+            continue
+        k = int(cum // 1000)
+        if cur is None or cur["k"] != k:
+            cur = {"k": k, "segs": [], "t0": a.get("ts"), "t1": b.get("ts"), "m": 0.0,
+                   "hr": []}
+            out.append(cur)
+        cur["segs"].append((_bearing_deg(a["lat"], a["lon"], b["lat"], b["lon"]), d))
+        cur["m"] += d
+        cur["t1"] = b.get("ts")
+        if b.get("hr"):
+            cur["hr"].append(b["hr"])
+        cum += d
+    return [s for s in out if s["m"] >= 300]        # el pedazo final muy corto no cuenta
+
+
+def _dew_point(t: Optional[float], rh: Optional[float]) -> Optional[float]:
+    if t is None or not rh:
+        return None
+    g = math.log(rh / 100) + 17.62 * t / (243.12 + t)   # Magnus
+    return round(243.12 * g / (17.62 - g), 1)
+
+
+@_bg_tool(name="garmin_run_weather",
+          annotations={"title": "Viento y clima por km de una carrera", **_RO})
+def garmin_run_weather(activity_id: str) -> dict:
+    """Viento y clima kilómetro a kilómetro de una carrera con GPS: en cada km, el viento de
+    frente (positivo) o a favor (negativo) y lateral según tu rumbo, la temperatura, la
+    humedad y el punto de rocío a esa hora, más tu ritmo y FC media de ese km. Clima horario
+    de Open-Meteo (a 10 m; a tu altura el viento es menor), sin coordenadas en la respuesta.
+    Sirve para explicar un km lento o una FC alta; no corrige el ritmo. Solo lectura."""
+    try:
+        aid = str(activity_id).strip()
+        if not aid.isdigit():
+            return {"error": "activity_id debe ser el número de la actividad."}
+        details = _call("get_activity_details", aid, 2000, 0) or {}
+        pts = _points_from_details(details)
+        if len(pts) < 10 or not any(p.get("ts") for p in pts):
+            return {"error": "Esta actividad no tiene GPS con hora (¿cinta o interior?)."}
+        kms = _km_splits_with_heading(pts)
+        if not kms:
+            return {"error": "El recorrido con GPS es demasiado corto."}
+        ts = [p["ts"] for p in pts if p.get("ts")]
+        clat = sum(p["lat"] for p in pts) / len(pts)
+        clon = sum(p["lon"] for p in pts) / len(pts)
+        try:
+            data, endpoint = _om_fetch(clat, clon, min(ts), max(ts), hourly=RUN_WX_HOURLY)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+            return {"error": f"Open-Meteo no respondió ({type(e).__name__}: "
+                             f"{_scrub(e)[:120]})."}
+        h = data.get("hourly") or {}
+        rows = []
+        for s in kms:
+            mid = ((s["t0"] or 0) + (s["t1"] or 0)) / 2 if s["t0"] and s["t1"] else None
+            wfrom = _hourly_at(h, "wind_direction_10m", mid) if mid else None
+            wspd = _hourly_at(h, "wind_speed_10m", mid) if mid else None
+            head = cross = None
+            if wfrom is not None and wspd is not None:
+                parts = [(_wind_parts(b, wfrom, wspd), m) for b, m in s["segs"]]
+                head = round(sum(p[0] * m for p, m in parts) / s["m"], 1)
+                cross = round(sum(p[1] * m for p, m in parts) / s["m"], 1)
+            secs = (s["t1"] - s["t0"]) if s["t0"] and s["t1"] else None
+            t = _hourly_at(h, "temperature_2m", mid) if mid else None
+            rh = _hourly_at(h, "relative_humidity_2m", mid) if mid else None
+            dp = _hourly_at(h, "dew_point_2m", mid) if mid else None
+            rows.append({"km": s["k"] + 1, "meters": round(s["m"]),
+                         "pace_min_km": _pace(s["m"] / secs) if secs else None,
+                         "avg_hr": round(sum(s["hr"]) / len(s["hr"])) if s["hr"] else None,
+                         "headwind_kmh": head, "crosswind_kmh": cross,
+                         "wind_kmh": wspd, "wind_from_deg": wfrom,
+                         "gust_kmh": _hourly_at(h, "wind_gusts_10m", mid) if mid else None,
+                         "temp_c": t, "rh_pct": rh,
+                         "dew_point_c": dp if dp is not None else _dew_point(t, rh),
+                         "apparent_temp_c": _hourly_at(h, "apparent_temperature", mid)
+                         if mid else None})
+        heads = [r for r in rows if r["headwind_kmh"] is not None]
+        temps = [r["temp_c"] for r in rows if r["temp_c"] is not None]
+        dps = [r["dew_point_c"] for r in rows if r["dew_point_c"] is not None]
+        notes = []
+        worst = max(heads, key=lambda r: r["headwind_kmh"]) if heads else None
+        if worst and worst["headwind_kmh"] >= HEADWIND_FLAG_KMH:
+            notes.append(f"Viento de frente fuerte en el km {worst['km']} "
+                         f"({worst['headwind_kmh']:g} km/h a 10 m): ese km puede salir "
+                         "más lento o con más FC sin que sea la forma.")
+        if temps and max(temps) >= 22 or dps and max(dps) >= 16:
+            notes.append("Calor o humedad altos: la FC sube a igual ritmo y el VO2máx "
+                         "efectivo de esta carrera sale más bajo; compárala con días "
+                         "parecidos.")
+        return {"activity_id": aid, "source": "open-meteo", "endpoint": endpoint,
+                "kms": rows,
+                "summary": {
+                    "temp_c": [min(temps), max(temps)] if temps else None,
+                    "dew_point_c_max": max(dps) if dps else None,
+                    "headwind_avg_kmh": round(sum(r["headwind_kmh"] for r in heads)
+                                              / len(heads), 1) if heads else None,
+                    "km_most_headwind": worst["km"] if worst else None,
+                    "km_most_tailwind": min(heads, key=lambda r: r["headwind_kmh"])["km"]
+                    if heads else None},
+                "units": {"wind": "km/h a 10 m; de frente > 0, a favor < 0",
+                          "temp": "°C", "rh": "%"},
+                "notes": notes}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# Plan frente a lo hecho: el entrenamiento agendado ese día (pasos con su duración o
+# distancia y su objetivo de ritmo o FC) frente a los bloques que el reloj grabó al seguirlo
+# (splits tipados INTERVAL_*), en orden. Las repeticiones se despliegan.
+_STEP_TO_BLOCK = {"warmup": "INTERVAL_WARMUP", "interval": "INTERVAL_ACTIVE",
+                  "active": "INTERVAL_ACTIVE", "recovery": "INTERVAL_RECOVERY",
+                  "rest": "INTERVAL_REST", "cooldown": "INTERVAL_COOLDOWN",
+                  "other": "INTERVAL_ACTIVE"}
+
+
+def _flat_steps(steps: list) -> list[dict]:
+    out = []
+    for st in sorted(steps or [], key=lambda x: x.get("stepOrder") or 0):
+        if st.get("type") == "RepeatGroupDTO" or st.get("numberOfIterations"):
+            for _ in range(int(st.get("numberOfIterations") or 1)):
+                out += _flat_steps(st.get("workoutSteps") or [])
+        else:
+            out.append(st)
+    return out
+
+
+def _planned_step(st: dict) -> dict:
+    kind = ((st.get("stepType") or {}).get("stepTypeKey") or "other").lower()
+    end = ((st.get("endCondition") or {}).get("conditionTypeKey") or "").lower()
+    val = st.get("endConditionValue")
+    tkey = ((st.get("targetType") or {}).get("workoutTargetTypeKey") or "").lower()
+    lo, hi = st.get("targetValueOne"), st.get("targetValueTwo")
+    p = {"kind": kind, "end": end,
+         "minutes": round(val / 60, 1) if end == "time" and val else None,
+         "km": round(val / 1000, 2) if end == "distance" and val else None,
+         "target": None}
+    if tkey == "pace.zone" and lo and hi:
+        p["target"] = {"type": "pace", "slow": _pace(min(lo, hi)), "fast": _pace(max(lo, hi)),
+                       "lo_mps": min(lo, hi), "hi_mps": max(lo, hi)}
+    elif tkey == "heart.rate.zone" and lo and hi:
+        p["target"] = {"type": "hr", "low": round(min(lo, hi)), "high": round(max(lo, hi))}
+    elif tkey == "heart.rate.zone" and st.get("zoneNumber"):
+        p["target"] = {"type": "hr_zone", "zone": st.get("zoneNumber")}
+    return p
+
+
+def _check_step(p: dict, b: dict, floors: Optional[list]) -> dict:
+    dist, dur = b.get("distance") or 0, b.get("duration") or 0
+    speed = dist / dur if dist and dur else None
+    hr = b.get("averageHR")
+    r = {"planned": {k: v for k, v in p.items() if k not in ("target",) and v is not None},
+         "done": {"minutes": round(dur / 60, 1) if dur else None,
+                  "km": round(dist / 1000, 2) if dist else None,
+                  "pace_min_km": _pace(speed) if speed else None,
+                  "avg_hr": round(hr) if hr else None},
+         "target": None, "result": "sin objetivo"}
+    t = p.get("target")
+    if t:
+        r["target"] = {k: v for k, v in t.items() if not k.endswith("_mps")}
+        if t["type"] == "pace" and speed:
+            if speed < t["lo_mps"]:
+                r["result"] = "más lento"
+                r["off_s_km"] = round(1000 / speed - 1000 / t["lo_mps"])
+            elif speed > t["hi_mps"]:
+                r["result"] = "más rápido"
+                r["off_s_km"] = round(1000 / speed - 1000 / t["hi_mps"])
+            else:
+                r["result"] = "en el objetivo"
+        elif t["type"] in ("hr", "hr_zone") and hr:
+            lo, hi = (t.get("low"), t.get("high"))
+            if t["type"] == "hr_zone" and floors:
+                z = int(t["zone"])
+                lo = floors[z - 1] if 0 < z <= len(floors) else None
+                hi = floors[z] - 1 if z < len(floors) else None
+            if lo and hr < lo:
+                r["result"] = "FC por debajo"
+                r["off_bpm"] = round(hr - lo)
+            elif hi and hr > hi:
+                r["result"] = "FC por encima"
+                r["off_bpm"] = round(hr - hi)
+            else:
+                r["result"] = "en el objetivo"
+    if p.get("minutes") and dur:
+        r["duration_pct"] = round(dur / 60 / p["minutes"] * 100)
+    if p.get("km") and dist:
+        r["distance_pct"] = round(dist / 1000 / p["km"] * 100)
+    return r
+
+
+@_bg_tool(name="garmin_plan_vs_actual",
+          annotations={"title": "Plan frente a lo hecho", **_RO})
+def garmin_plan_vs_actual(date: Optional[str] = None,
+                          activity_id: Optional[str] = None) -> dict:
+    """Compara el entrenamiento agendado en tu calendario de Garmin con lo que corriste ese
+    día: paso a paso (calentamiento, series, recuperaciones, vuelta a la calma), lo planeado
+    (minutos o km y objetivo de ritmo o FC) frente a lo hecho (bloque que grabó el reloj al
+    seguir el entrenamiento), con "en el objetivo", "más rápido", "más lento" o FC fuera, y un
+    resumen con el % de pasos de trabajo en el objetivo. date (ISO, por defecto hoy) o
+    activity_id. Si corriste sin seguir el entrenamiento en el reloj no hay bloques: compara
+    solo el total. Solo lectura."""
+    try:
+        act = None
+        if activity_id:
+            aid = str(activity_id).strip()
+            if not aid.isdigit():
+                return {"error": "activity_id debe ser el número de la actividad."}
+            act = _call("get_activity", aid) or {}
+            summ = {**act, **(act.get("summaryDTO") or {})}
+            day = str(summ.get("startTimeLocal") or "")[:10]
+            if not day:
+                return {"error": "No encontré la fecha de esa actividad."}
+        else:
+            day = _iso(date).isoformat() if date else _d(None)
+        d = _date.fromisoformat(day)
+        planned = []
+        for it in (_call("get_scheduled_workouts", d.year, d.month) or {}).get(
+                "calendarItems") or []:
+            if it.get("itemType") == "workout" and (it.get("date") or "")[:10] == day:
+                planned.append(it)
+        planned = list({it.get("id"): it for it in planned}.values())
+        if not act:
+            acts = [a for a in (_call("get_activities_by_date", day, day, "running") or [])
+                    if "run" in ((a.get("activityType") or {}).get("typeKey") or "")]
+            acts.sort(key=lambda a: a.get("duration") or 0, reverse=True)
+            if acts:
+                aid = str(acts[0].get("activityId"))
+                act = acts[0]
+        if not planned and not act:
+            return {"date": day, "error": "Ese día no hay entrenamiento agendado ni carrera."}
+        if not planned:
+            return {"date": day, "activity_id": aid, "planned": None,
+                    "note": "Ese día no había entrenamiento agendado en tu calendario de "
+                            "Garmin: no hay plan con qué comparar."}
+        it = planned[0]
+        wk = _call("get_workout_by_id", it.get("workoutId")) or {}
+        steps = []
+        for seg in wk.get("workoutSegments") or []:
+            steps += _flat_steps(seg.get("workoutSteps") or [])
+        plan = [_planned_step(s) for s in steps]
+        out = {"date": day, "workout": it.get("title") or wk.get("workoutName"),
+               "workout_id": it.get("workoutId"), "planned_steps": len(plan)}
+        if not act:
+            out.update({"activity_id": None, "done": False,
+                        "note": "El entrenamiento estaba agendado y no hay carrera ese día."})
+            return out
+        summ = {**act, **(act.get("summaryDTO") or {})}
+        out.update({"activity_id": aid, "activity": summ.get("activityName"), "done": True})
+        try:
+            typed = (_call("get_activity_typed_splits", aid) or {}).get("splits") or []
+        except Exception:  # noqa: BLE001
+            typed = []
+        blocks = [b for b in typed if str(b.get("type") or "").startswith("INTERVAL_")]
+        floors = _hr_zone_floors()
+        plan_min = sum(p["minutes"] or 0 for p in plan)
+        plan_km = sum(p["km"] or 0 for p in plan)
+        out["totals"] = {"planned_minutes": round(plan_min, 1) if plan_min else None,
+                         "planned_km": round(plan_km, 2) if plan_km else None,
+                         "done_minutes": _r1(summ.get("duration"), 60.0),
+                         "done_km": _r1(summ.get("distance"), 1000.0, 2)}
+        if not blocks:
+            out["steps"] = None
+            out["note"] = ("El reloj no grabó los pasos del entrenamiento (¿lo corriste sin "
+                           "abrirlo en el reloj?): solo se comparan los totales.")
+            return out
+        rows, i = [], 0
+        for p in plan:
+            want = _STEP_TO_BLOCK.get(p["kind"], "INTERVAL_ACTIVE")
+            # Sigue el orden; si el reloj saltó un paso, busca el siguiente bloque del tipo.
+            j = next((k for k in range(i, min(i + 3, len(blocks)))
+                      if blocks[k].get("type") == want), None)
+            if j is None:
+                rows.append({"step": len(rows) + 1, "kind": p["kind"],
+                             "planned": {k: v for k, v in p.items() if k != "target"
+                                         and v is not None},
+                             "done": None, "result": "no hecho"})
+                continue
+            r = _check_step(p, blocks[j], floors)
+            rows.append({"step": len(rows) + 1, "kind": p["kind"], **r})
+            i = j + 1
+        work = [r for r in rows if r["kind"] == "interval" and r.get("target")]
+        hit = [r for r in work if r["result"] == "en el objetivo"]
+        out["steps"] = rows
+        out["summary"] = {
+            "work_steps_with_target": len(work), "work_steps_on_target": len(hit),
+            "on_target_pct": round(len(hit) / len(work) * 100) if work else None,
+            "faster": sum(1 for r in work if r["result"] == "más rápido"),
+            "slower": sum(1 for r in work if r["result"] == "más lento"),
+            "hr_out": sum(1 for r in work if r["result"].startswith("FC")),
+            "steps_not_done": sum(1 for r in rows if r["result"] == "no hecho"),
+            "extra_blocks": max(0, len(blocks) - (i if rows else 0))}
+        out["note"] = ("Cada paso se compara con el bloque que grabó el reloj (ritmo o FC media "
+                       "del bloque). Una serie apenas fuera del rango por cuestas, viento o "
+                       "calor no es un fallo: léelo con garmin_run_weather.")
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
 # Herramientas — monitor de forma y fatiga (LECTURA)
 # --------------------------------------------------------------------------- #
 # Con la carga de entrenamiento de Garmin de cada actividad (EPOC, todas las actividades):
@@ -6750,6 +7103,7 @@ def _points_from_details(details: dict) -> list[dict]:
     la, lo = idx.get("directlatitude"), idx.get("directlongitude")
     sp = idx.get("directspeed", idx.get("directenhancedspeed"))
     hr = idx.get("directheartrate")
+    tsi = idx.get("directtimestamp")
     if la is None or lo is None:
         return []
 
@@ -6767,7 +7121,9 @@ def _points_from_details(details: dict) -> list[dict]:
             continue
         if not (-85 < lat < 85 and -180 <= lon <= 180):
             continue
-        out.append({"lat": lat, "lon": lon, "speed": val(m, sp), "hr": val(m, hr)})
+        t = val(m, tsi)
+        out.append({"lat": lat, "lon": lon, "speed": val(m, sp), "hr": val(m, hr),
+                    "ts": t / 1000.0 if t else None})
     return out
 
 

@@ -1066,6 +1066,34 @@
   },
   "type": "object"
  },
+ "garmin_plan_vs_actual": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "date": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   }
+  },
+  "type": "object"
+ },
  "garmin_poster": {
   "additionalProperties": false,
   "properties": {
@@ -1182,6 +1210,18 @@
     "type": "integer"
    }
   },
+  "type": "object"
+ },
+ "garmin_run_weather": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "activity_id"
+  ],
   "type": "object"
  },
  "garmin_running_volume": {

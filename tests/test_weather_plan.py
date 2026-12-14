@@ -1,0 +1,149 @@
+"""Viento y clima por km, y plan frente a lo hecho. Ni Garmin ni Open-Meteo se contactan."""
+import json
+from datetime import date, datetime, timezone
+
+import pytest
+
+T0 = datetime(2026, 12, 13, 11, 0, tzinfo=timezone.utc).timestamp()
+
+
+def _line(n=301, north=True):
+    """3 km en línea recta (hacia el norte, o ida y vuelta), una muestra cada 10 m y 3 s."""
+    rows = []
+    for i in range(n):
+        k = i if north or i <= n // 2 else n - 1 - i
+        rows.append({"metrics": [4.60 + k * 10 / 111_195, -74.05, (T0 + i * 3) * 1000,
+                                 3.33, 140 + (i % 10)]})
+    return {"metricDescriptors": [{"key": "directLatitude", "metricsIndex": 0},
+                                  {"key": "directLongitude", "metricsIndex": 1},
+                                  {"key": "directTimestamp", "metricsIndex": 2},
+                                  {"key": "directSpeed", "metricsIndex": 3},
+                                  {"key": "directHeartRate", "metricsIndex": 4}],
+            "activityDetailMetrics": rows}
+
+
+def _om(wind_from=0.0, speed=20.0, temp=14.0):
+    hours = [T0 - 3600 + k * 3600 for k in range(4)]
+    return {"hourly": {"time": hours, "temperature_2m": [temp] * 4,
+                       "relative_humidity_2m": [70] * 4, "dew_point_2m": [8.6] * 4,
+                       "apparent_temperature": [13.0] * 4, "wind_speed_10m": [speed] * 4,
+                       "wind_direction_10m": [wind_from] * 4, "wind_gusts_10m": [30] * 4}}
+
+
+def test_wind_parts_head_tail_cross(m):
+    assert m._wind_parts(0, 0, 20) == pytest.approx((20, 0), abs=1e-6)      # de frente
+    assert m._wind_parts(0, 180, 20)[0] == pytest.approx(-20)                # a favor
+    assert m._wind_parts(90, 0, 20) == pytest.approx((0, 20), abs=1e-6)      # lateral
+    assert m._bearing_deg(0, 0, 1, 0) == pytest.approx(0, abs=0.01)
+    assert m._bearing_deg(0, 0, 0, 1) == pytest.approx(90, abs=0.01)
+
+
+def test_run_weather_headwind_by_km(m, fake_garmin, monkeypatch):
+    sent = {}
+
+    def om_get(url, params):
+        sent.update(params)
+        return _om(wind_from=0, speed=20)
+    monkeypatch.setattr(m, "_om_get", om_get)
+    fake_garmin({"get_activity_details": lambda aid, *a: _line()})
+    out = m.garmin_run_weather("123")
+    assert [r["km"] for r in out["kms"]] == [1, 2, 3]
+    assert all(r["headwind_kmh"] == pytest.approx(20, abs=0.5) for r in out["kms"])
+    assert out["kms"][0]["pace_min_km"] and out["kms"][0]["avg_hr"]
+    assert out["notes"] and "km" in out["notes"][0]
+    assert "wind_direction_10m" in sent["hourly"]
+    # Ni la respuesta ni lo pedido llevan más de 2 decimales de coordenadas.
+    assert "4.6" not in json.dumps(out) and "-74.05" not in json.dumps(out)
+    assert sent["latitude"] == round(sent["latitude"], 2)
+
+
+def test_run_weather_out_and_back_cancels(m, fake_garmin, monkeypatch):
+    monkeypatch.setattr(m, "_om_get", lambda url, p: _om(wind_from=0, speed=20))
+    fake_garmin({"get_activity_details": lambda aid, *a: _line(north=False)})
+    kms = m.garmin_run_weather("123")["kms"]
+    assert kms[0]["headwind_kmh"] > 15 and kms[-1]["headwind_kmh"] < -15   # ida y vuelta
+
+
+def test_run_weather_without_gps(m, fake_garmin):
+    fake_garmin({"get_activity_details": {"metricDescriptors": [], "activityDetailMetrics": []}})
+    assert "error" in m.garmin_run_weather("123")
+    assert "error" in m.garmin_run_weather("12; x")
+
+
+def _workout():
+    def step(order, kind, secs=None, meters=None, target=None):
+        s = {"type": "ExecutableStepDTO", "stepOrder": order,
+             "stepType": {"stepTypeKey": kind},
+             "endCondition": {"conditionTypeKey": "time" if secs else "distance"},
+             "endConditionValue": secs or meters, "targetType": None}
+        if target:
+            s["targetType"] = {"workoutTargetTypeKey": target[0]}
+            s["targetValueOne"], s["targetValueTwo"] = target[1], target[2]
+        return s
+    pace = ("pace.zone", 1000 / 285, 1000 / 275)          # 4:45 a 4:35 /km
+    return {"workoutName": "3x1 km", "workoutSegments": [{"workoutSteps": [
+        step(1, "warmup", secs=600, target=("heart.rate.zone", 120, 140)),
+        {"type": "RepeatGroupDTO", "stepOrder": 2, "numberOfIterations": 3, "workoutSteps": [
+            step(3, "interval", meters=1000, target=pace),
+            step(4, "recovery", secs=120)]},
+        step(5, "cooldown", secs=600)]}]}
+
+
+def _block(kind, secs, meters, hr):
+    return {"type": kind, "duration": secs, "distance": meters, "averageHR": hr}
+
+
+def test_plan_vs_actual_steps(m, fake_garmin):
+    blocks = [_block("INTERVAL_WARMUP", 600, 1800, 135),
+              _block("INTERVAL_ACTIVE", 280, 1000, 160),       # 4:40 en el rango
+              _block("INTERVAL_RECOVERY", 120, 300, 140),
+              _block("INTERVAL_ACTIVE", 265, 1000, 165),       # 4:25 más rápido
+              _block("INTERVAL_RECOVERY", 120, 300, 140),
+              _block("INTERVAL_ACTIVE", 300, 1000, 158),       # 5:00 más lento
+              _block("INTERVAL_RECOVERY", 120, 300, 140),
+              _block("INTERVAL_COOLDOWN", 600, 1700, 130),
+              {"type": "RWD_RUN", "duration": 10, "distance": 30}]
+    fake_garmin({
+        "get_activity": {"activityName": "3x1", "startTimeLocal": "2026-12-10 06:00:00",
+                         "duration": 3000, "distance": 9400},
+        "get_scheduled_workouts": lambda y, mo: {"calendarItems": [
+            {"itemType": "workout", "date": "2026-12-10", "id": 9, "workoutId": 44,
+             "title": "3x1 km"}]},
+        "get_workout_by_id": lambda wid: _workout(),
+        "get_activity_typed_splits": lambda aid: {"splits": blocks},
+        "get_heart_rate_zones": []})
+    out = m.garmin_plan_vs_actual(activity_id="555")
+    assert out["done"] is True and out["planned_steps"] == 8
+    res = [r["result"] for r in out["steps"]]
+    assert res[0] == "en el objetivo"                          # FC 135 en 120-140
+    assert [res[i] for i in (1, 3, 5)] == ["en el objetivo", "más rápido", "más lento"]
+    assert out["steps"][3]["off_s_km"] == -10 and out["steps"][5]["off_s_km"] == 15
+    s = out["summary"]
+    assert s["work_steps_with_target"] == 3 and s["on_target_pct"] == 33
+    assert s["steps_not_done"] == 0
+
+
+def test_plan_vs_actual_without_plan_or_blocks(m, fake_garmin):
+    fake_garmin({"get_scheduled_workouts": lambda y, mo: {"calendarItems": []},
+                 "get_activities_by_date": lambda s, e, *a: [
+                     {"activityId": 7, "activityType": {"typeKey": "running"}, "duration": 1800}]})
+    out = m.garmin_plan_vs_actual(date="2026-12-11")
+    assert out["planned"] is None and out["activity_id"] == "7"
+    fake_garmin({
+        "get_scheduled_workouts": lambda y, mo: {"calendarItems": [
+            {"itemType": "workout", "date": "2026-12-12", "id": 1, "workoutId": 2}]},
+        "get_workout_by_id": lambda wid: _workout(),
+        "get_activities_by_date": lambda s, e, *a: [
+            {"activityId": 8, "activityType": {"typeKey": "running"}, "duration": 2400,
+             "distance": 7000}],
+        "get_activity_typed_splits": lambda aid: {"splits": []},
+        "get_heart_rate_zones": []})
+    out = m.garmin_plan_vs_actual(date="2026-12-12")
+    assert out["steps"] is None and out["totals"]["done_km"] == 7.0
+    fake_garmin({
+        "get_scheduled_workouts": lambda y, mo: {"calendarItems": [
+            {"itemType": "workout", "date": "2026-12-12", "id": 1, "workoutId": 2}]},
+        "get_workout_by_id": lambda wid: _workout(),
+        "get_activities_by_date": lambda s, e, *a: []})
+    out = m.garmin_plan_vs_actual(date="2026-12-12")
+    assert out["done"] is False

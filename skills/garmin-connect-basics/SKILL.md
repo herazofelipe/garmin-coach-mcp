@@ -72,6 +72,10 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - Effective VO2max: `garmin_effective_vo2max` (per run from pace and HR, 30-day value, race
   predictions corrected by the marathon shape as in Runalyze; `time_without_shape` is the
   ceiling with full volume). Read the trend; heat and altitude lower it.
+- Wind and weather by km: `garmin_run_weather` (head or tail wind, crosswind, temperature and
+  dew point per km of a GPS run). Explains a slow km; never corrects paces.
+- Plan vs. actual: `garmin_plan_vs_actual` (scheduled workout step by step against the
+  watch's blocks: on target, faster, slower or HR out). No blocks: only totals compare.
 - Maps: `garmin_map_tiles` (tiles, max square, max cluster), `garmin_route_map` (one run
   coloured by HR zone or pace, or all runs overlaid), `garmin_poster` (a year of run shapes).
   One run's route and the tiles image sit on the OpenStreetMap street map; no coordinates;
