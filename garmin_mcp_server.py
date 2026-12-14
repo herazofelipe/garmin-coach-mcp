@@ -6958,14 +6958,24 @@ def _font(size: int):
         return ImageFont.load_default()
 
 
-def _image_result(png: bytes, info: dict, include_png: bool) -> Any:
+def _jpeg(img, quality: int = 84) -> bytes:
+    """Una imagen con mapa de fondo pesa mucho en PNG (más de 1 MB); en JPEG, unos 200 KB."""
+    import io
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality, optimize=True,
+                            progressive=True)
+    return buf.getvalue()
+
+
+def _image_result(png: bytes, info: dict, include_png: bool, fmt: str = "png") -> Any:
     """Para el chat: la imagen y el resumen. Para el tablero (include_png=true): el resumen con
-    el PNG en base64, que la página muestra y deja guardar."""
-    info = {**info, "image_kb": round(len(png) / 1024)}
+    la imagen en base64 (png_base64, aunque sea JPEG: image_format dice cuál), que la página
+    muestra y deja guardar."""
+    info = {**info, "image_kb": round(len(png) / 1024), "image_format": fmt}
     if include_png:
         return {**info, "png_base64": base64.b64encode(png).decode("ascii")}
     from fastmcp.utilities.types import Image
-    return [Image(data=png, format="png"), info]
+    return [Image(data=png, format=fmt), info]
 
 
 def _map_runs(days: int) -> list[dict]:
@@ -7087,7 +7097,8 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
                          "sin leer puede haber pisado ese cuadro antes." if pending else ""))}
         if errors:
             info["errors"] = errors
-        return _image_result(_png(img), info, include_png)
+        return _image_result(_jpeg(img) if base else _png(img), info, include_png,
+                             "jpeg" if base else "png")
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -7207,7 +7218,8 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
                 tot = sum(counts) or 1
                 info["share_by_zone_pct"] = {f"Z{i + 1}": round(c / tot * 100) for i, c
                                              in enumerate(counts)}
-            return _image_result(_png(img), info, include_png)
+            return _image_result(_jpeg(img) if base else _png(img), info, include_png,
+                                 "jpeg" if base else "png")
         days = max(7, min(int(days), 3650))
         runs = _map_runs(days)
         loaded, errors, pending = _load_tracks(runs, max(10, min(int(max_new_activities), 400)))

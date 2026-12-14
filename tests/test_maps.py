@@ -164,6 +164,7 @@ def test_route_map_draws_basemap_under_route(m, garmin_maps, monkeypatch):
     monkeypatch.setattr(m, "_fetch_tile", fake_tile)
     out = m.garmin_route_map(activity_id="503", include_png=True)
     assert out["basemap"] is True and asked
+    assert out["image_format"] == "jpeg"                    # con fondo, JPEG: mucho más liviano
     assert len(set(asked)) <= m.MAP_BASEMAP_MAX_TILES
     img = _png_of(out)
     assert img.getpixel((500, 5)) != m._MAP_BG              # el fondo es el mapa
@@ -176,7 +177,7 @@ def test_route_map_draws_basemap_under_route(m, garmin_maps, monkeypatch):
 
 def test_route_map_without_tiles_falls_back_to_plain_background(m, garmin_maps):
     out = m.garmin_route_map(activity_id="503", include_png=True)
-    assert out["basemap"] is False
+    assert out["basemap"] is False and out["image_format"] == "png"
     assert _png_of(out).getpixel((500, 5)) == m._MAP_BG
 
 
