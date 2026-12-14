@@ -530,9 +530,9 @@ fastmcp-tasks==4.2.5 \
     --hash=sha256:b02818deb399c1ce6d84eb51ed5c49164987cb4e74460c96f3c19aa7c04de48a \
     --hash=sha256:ff06be87d5782c6f8acde4127aa65c5abb3946d06ae452eae45f47392b6ebf6b
     # via -r requirements.in
-garminconnect==0.3.20 \
-    --hash=sha256:1e156f4242bc4214d5d86788503b2d5ebd92a14698dbd3906f765f06eaac551c \
-    --hash=sha256:d56a1720dff5f4d64be5f105d082bb6b546480a1920f901f1523c19aa76791fc
+garminconnect==0.3.21 \
+    --hash=sha256:218f9da0bbfb7022e3a5c2f4ea58168a65de2d5293546ec87ab848e207e7acf9 \
+    --hash=sha256:376582e43f1ba0acdcd4d5215c466b8dafbab2eb8467e2bbfcdfeab6cbe908a1
     # via -r requirements.in
 griffelib==2.4.1 \
     --hash=sha256:40c028dd2e623f464423f0e11e3c553158f1cf4f1368239a370534d73e1407ff \
