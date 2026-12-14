@@ -6662,7 +6662,7 @@ def garmin_running_volume(years: int = 3) -> dict:
 # Las rutas salen de la serie GPS de cada actividad (get_activity_details). Privacidad: a cada
 # ruta se le quitan los primeros y los últimos privacy_m metros (300 por defecto) para no
 # marcar dónde empiezas y terminas. El recorrido de una carrera y las cuadrículas llevan mapa
-# de fondo (cuadros de CARTO con datos de OpenStreetMap; MAP_BASEMAP=0 lo apaga); el mapa de
+# de fondo (OpenStreetMap; MAP_BASEMAP=0 lo apaga); el mapa de
 # calor y el póster no. Las
 # respuestas en texto nunca llevan coordenadas ni números de cuadrícula, solo conteos. Las
 # imágenes solo viajan dentro del conector (ruta secreta): no hay otra dirección pública.
@@ -6832,16 +6832,17 @@ class _Frame:
         return self.ox + (x - self.x0) * self.scale, self.oy + (y - self.y0) * self.scale
 
 
-# Mapa de fondo: cuadros raster de CARTO (estilo oscuro, datos de OpenStreetMap) detrás de la
-# ruta o de las cuadrículas, con su atribución en la imagen. Este servidor los pide (solo la
-# zona del dibujo, sin nada de tu cuenta) y los guarda en memoria; si no llegan, la imagen sale
-# sin fondo, como antes. MAP_BASEMAP=0 lo apaga; MAP_BASEMAP_URL cambia el proveedor.
-MAP_BASEMAP_URL = os.environ.get(
-    "MAP_BASEMAP_URL", "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png")
-MAP_BASEMAP_ATTR = os.environ.get("MAP_BASEMAP_ATTR", "(c) OpenStreetMap (c) CARTO")
-MAP_BASEMAP_TILE_PX = 640       # tamaño de cada cuadro en la imagen: rótulos legibles en el móvil
+# Mapa de fondo: cuadros del mapa estándar de OpenStreetMap detrás de la ruta o de las
+# cuadrículas, algo desaturados para que resalten los colores de las zonas, con la atribución
+# en la imagen. Este servidor los pide (solo la zona del dibujo, sin nada de tu cuenta), con un
+# User-Agent propio, y los guarda en memoria, como pide la política de uso de OpenStreetMap; si
+# no llegan, la imagen sale sin fondo, como antes. MAP_BASEMAP=0 lo apaga; MAP_BASEMAP_URL y
+# MAP_BASEMAP_ATTR cambian el proveedor (cuadros de 256 px, o de 512 con MAP_BASEMAP_TILE_PX).
+MAP_BASEMAP_URL = os.environ.get("MAP_BASEMAP_URL", "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+MAP_BASEMAP_ATTR = os.environ.get("MAP_BASEMAP_ATTR", "(c) OpenStreetMap contributors")
+MAP_BASEMAP_TILE_PX = int(os.environ.get("MAP_BASEMAP_TILE_PX") or 512)  # cuadro en la imagen
 MAP_BASEMAP_MAX_TILES = 36
-_basemap_cache: dict[tuple[int, int, int], bytes] = {}
+_basemap_cache: dict[tuple, bytes] = {}
 
 
 def _basemap_on() -> bool:
@@ -6859,15 +6860,16 @@ def _fetch_tile(z: int, x: int, y: int) -> bytes:
 
 
 def _tile_bytes(key: tuple[int, int, int]) -> Optional[bytes]:
-    if key in _basemap_cache:
-        return _basemap_cache[key]
+    ck = (MAP_BASEMAP_URL, *key)
+    if ck in _basemap_cache:
+        return _basemap_cache[ck]
     try:
         data = _fetch_tile(*key)
     except Exception:  # noqa: BLE001
         return None
     if len(_basemap_cache) > 600:
         _basemap_cache.pop(next(iter(_basemap_cache)))
-    _basemap_cache[key] = data
+    _basemap_cache[ck] = data
     return data
 
 
@@ -6878,7 +6880,7 @@ def _basemap(w: int, h: int, scale: float, offx: float, offy: float):
         return None
     import io
     from concurrent.futures import ThreadPoolExecutor
-    from PIL import Image as PILImage
+    from PIL import Image as PILImage, ImageEnhance
     z = max(2, min(18, round(math.log2(scale / MAP_BASEMAP_TILE_PX))))
     while True:
         n = 2 ** z
@@ -6908,7 +6910,10 @@ def _basemap(w: int, h: int, scale: float, offx: float, offy: float):
         canvas.paste(tile.resize((max(1, x1 - x0), max(1, y1 - y0)),
                                  PILImage.Resampling.LANCZOS), (x0, y0))
         got += 1
-    return canvas if got else None
+    if not got:
+        return None
+    # Menos color y un poco más oscuro: la ruta y los cuadros son lo que tiene que resaltar.
+    return ImageEnhance.Brightness(ImageEnhance.Color(canvas).enhance(0.35)).enhance(0.9)
 
 
 def _panel(img, box: tuple, alpha: int = 170):
@@ -6998,7 +7003,7 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
     14, unos 2,4 km de lado) has pisado corriendo en el periodo (days: 30 a 7300), los nuevos
     de los últimos 30 días y de este año, el cuadrado más grande totalmente visitado y el grupo
     más grande de cuadros rodeados (max cluster), con una imagen de tu zona habitual sobre
-    el mapa de calles (CARTO/OpenStreetMap). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
+    el mapa de calles (OpenStreetMap). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
     400): las demás se suman en las siguientes llamadas. include_png=true devuelve el PNG en
     base64 (para el tablero) en vez de la imagen. Solo lectura."""
     try:
@@ -7116,7 +7121,7 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
     (color_by="hr_zone") o por ritmo (color_by="pace", azul lento a rojo rápido). Sin
     activity_id: todas tus rutas del periodo (days: 7 a 3650) superpuestas, más brillantes
     donde más corres, en tu zona habitual (sin mapa de fondo). El recorrido de una carrera
-    va sobre el mapa de calles (CARTO/OpenStreetMap). A cada ruta se le quitan los
+    va sobre el mapa de calles (OpenStreetMap). A cada ruta se le quitan los
     primeros y últimos privacy_m metros (0 a 2000, 300 por defecto). include_png=true
     devuelve el PNG en base64 (para el tablero) en vez de la imagen. Solo lectura."""
     try:

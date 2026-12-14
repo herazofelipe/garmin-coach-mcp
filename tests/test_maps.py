@@ -166,7 +166,7 @@ def test_route_map_draws_basemap_under_route(m, garmin_maps, monkeypatch):
     assert out["basemap"] is True and asked
     assert len(set(asked)) <= m.MAP_BASEMAP_MAX_TILES
     img = _png_of(out)
-    assert img.getpixel((500, 5)) == (40, 90, 200)          # el fondo es el mapa
+    assert img.getpixel((500, 5)) != m._MAP_BG              # el fondo es el mapa
     _no_coordinates({k: v for k, v in out.items() if k != "png_base64"})
     # Los cuadros quedan en memoria: la segunda imagen no vuelve a pedirlos.
     n = len(asked)
