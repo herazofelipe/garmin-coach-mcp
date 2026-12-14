@@ -147,3 +147,45 @@ def test_plan_vs_actual_without_plan_or_blocks(m, fake_garmin):
         "get_activities_by_date": lambda s, e, *a: []})
     out = m.garmin_plan_vs_actual(date="2026-12-12")
     assert out["done"] is False
+
+
+def test_open_meteo_retries_429_and_caches(m, monkeypatch):
+    import io
+    import urllib.error
+    calls = []
+
+    def urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+        return io.BytesIO(b'{"hourly": {"time": [1]}}')
+    monkeypatch.setattr(m.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    monkeypatch.setattr(m, "_om_cache", {})
+    assert m._om_get(m.OM_ARCHIVE_URL, {"a": 1}) == {"hourly": {"time": [1]}}
+    assert len(calls) == 2
+    m._om_get(m.OM_ARCHIVE_URL, {"a": 1})                      # de la caché
+    assert len(calls) == 2
+
+
+def test_run_weather_falls_back_to_garmin_station(m, fake_garmin, monkeypatch):
+    def down(url, params):
+        raise OSError("429")
+    monkeypatch.setattr(m, "_om_get", down)
+    fake_garmin({"get_activity_details": lambda aid, *a: _line(),
+                 "get_activity_weather": {"windDirection": 180, "windSpeed": 9, "temp": 59,
+                                          "dewPoint": 50, "relativeHumidity": 72}})
+    out = m.garmin_run_weather("123")
+    assert out["source"] == "garmin_station" and out["notes"]
+    assert out["kms"][0]["headwind_kmh"] == pytest.approx(-9, abs=0.5)   # a favor
+    assert out["kms"][0]["temp_c"] == 15.0
+
+
+def test_hr_floor_of_60_is_a_ceiling(m):
+    st = {"stepType": {"stepTypeKey": "interval"}, "endCondition": {"conditionTypeKey": "time"},
+          "endConditionValue": 180, "targetType": {"workoutTargetTypeKey": "heart.rate.zone"},
+          "targetValueOne": 60, "targetValueTwo": 185}
+    p = m._planned_step(st)
+    assert p["target"] == {"type": "hr", "low": None, "high": 185}
+    r = m._check_step(p, {"duration": 180, "distance": 700, "averageHR": 190}, None)
+    assert r["result"] == "FC por encima" and r["target"] == {"type": "hr", "high": 185}

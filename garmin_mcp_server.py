@@ -1147,11 +1147,32 @@ def _activity_place_time(full: Any, typed: list) -> dict:
     return {"lat": lat, "lon": lon, "t0": t0, "t1": t1 or t0}
 
 
+_om_cache: dict[str, tuple[float, dict]] = {}
+
+
 def _om_get(url: str, params: dict) -> dict:
+    """GET a Open-Meteo con caché en memoria (el pasado no cambia) y dos reintentos si
+    responde 429: desde un servidor compartido como Render el límite se alcanza a ratos."""
     q = urllib.parse.urlencode(params)
-    req = urllib.request.Request(f"{url}?{q}", headers={"User-Agent": "garmin-mcp"})
-    with urllib.request.urlopen(req, timeout=OM_TIMEOUT_S) as r:
-        return json.loads(r.read().decode("utf-8"))
+    key = f"{url}?{q}"
+    hit = _om_cache.get(key)
+    ttl = 12 * 3600 if url == OM_ARCHIVE_URL else 1800
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    req = urllib.request.Request(key, headers={"User-Agent": "garmin-mcp"})
+    for wait in (2.0, 5.0, None):
+        try:
+            with urllib.request.urlopen(req, timeout=OM_TIMEOUT_S) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or wait is None:
+                raise
+            time.sleep(wait)
+    if len(_om_cache) > 200:
+        _om_cache.pop(next(iter(_om_cache)))
+    _om_cache[key] = (time.time(), data)
+    return data
 
 
 def _om_fetch(lat: float, lon: float, t0: float, t1: float,
@@ -6612,12 +6633,33 @@ def garmin_run_weather(activity_id: str) -> dict:
         ts = [p["ts"] for p in pts if p.get("ts")]
         clat = sum(p["lat"] for p in pts) / len(pts)
         clon = sum(p["lon"] for p in pts) / len(pts)
+        source, notes = "open-meteo", []
         try:
             data, endpoint = _om_fetch(clat, clon, min(ts), max(ts), hourly=RUN_WX_HOURLY)
+            h = data.get("hourly") or {}
         except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
-            return {"error": f"Open-Meteo no respondió ({type(e).__name__}: "
-                             f"{_scrub(e)[:120]})."}
-        h = data.get("hourly") or {}
+            # Respaldo: la observación de la estación que Garmin asignó a la actividad, la
+            # misma para toda la carrera.
+            try:
+                gw = _call("get_activity_weather", aid) or {}
+            except Exception:  # noqa: BLE001
+                gw = {}
+            if not isinstance(gw, dict) or gw.get("windDirection") is None:
+                return {"error": f"Open-Meteo no respondió ({type(e).__name__}: "
+                                 f"{_scrub(e)[:120]}) y Garmin no trae viento para esta "
+                                 "actividad."}
+            source, endpoint = "garmin_station", None
+            span = [min(ts) - 1800, max(ts) + 1800]
+            t_c, dp_c = _f_to_c(gw.get("temp")), _f_to_c(gw.get("dewPoint"))
+            h = {"time": span, "wind_direction_10m": [gw.get("windDirection")] * 2,
+                 "wind_speed_10m": [gw.get("windSpeed")] * 2, "temperature_2m": [t_c] * 2,
+                 "relative_humidity_2m": [gw.get("relativeHumidity")] * 2,
+                 "dew_point_2m": [dp_c] * 2, "apparent_temperature": [_f_to_c(
+                     gw.get("apparentTemp"))] * 2, "wind_gusts_10m": [None] * 2}
+            notes.append("Open-Meteo no respondió: uso la estación que Garmin asignó a la "
+                         "actividad (un solo dato para toda la carrera, a veces lejos). El "
+                         "viento va en la unidad de Garmin, sin documentar: mira el signo "
+                         "(de frente o a favor) más que el número.")
         rows = []
         for s in kms:
             mid = ((s["t0"] or 0) + (s["t1"] or 0)) / 2 if s["t0"] and s["t1"] else None
@@ -6645,9 +6687,8 @@ def garmin_run_weather(activity_id: str) -> dict:
         heads = [r for r in rows if r["headwind_kmh"] is not None]
         temps = [r["temp_c"] for r in rows if r["temp_c"] is not None]
         dps = [r["dew_point_c"] for r in rows if r["dew_point_c"] is not None]
-        notes = []
         worst = max(heads, key=lambda r: r["headwind_kmh"]) if heads else None
-        if worst and worst["headwind_kmh"] >= HEADWIND_FLAG_KMH:
+        if worst and source == "open-meteo" and worst["headwind_kmh"] >= HEADWIND_FLAG_KMH:
             notes.append(f"Viento de frente fuerte en el km {worst['km']} "
                          f"({worst['headwind_kmh']:g} km/h a 10 m): ese km puede salir "
                          "más lento o con más FC sin que sea la forma.")
@@ -6655,7 +6696,7 @@ def garmin_run_weather(activity_id: str) -> dict:
             notes.append("Calor o humedad altos: la FC sube a igual ritmo y el VO2máx "
                          "efectivo de esta carrera sale más bajo; compárala con días "
                          "parecidos.")
-        return {"activity_id": aid, "source": "open-meteo", "endpoint": endpoint,
+        return {"activity_id": aid, "source": source, "endpoint": endpoint,
                 "kms": rows,
                 "summary": {
                     "temp_c": [min(temps), max(temps)] if temps else None,
@@ -6706,7 +6747,10 @@ def _planned_step(st: dict) -> dict:
         p["target"] = {"type": "pace", "slow": _pace(min(lo, hi)), "fast": _pace(max(lo, hi)),
                        "lo_mps": min(lo, hi), "hi_mps": max(lo, hi)}
     elif tkey == "heart.rate.zone" and lo and hi:
-        p["target"] = {"type": "hr", "low": round(min(lo, hi)), "high": round(max(lo, hi))}
+        low = round(min(lo, hi))
+        # Un piso de 80 lpm o menos es un techo de FC (así se crean los techos en Garmin).
+        p["target"] = {"type": "hr", "low": low if low > 80 else None,
+                       "high": round(max(lo, hi))}
     elif tkey == "heart.rate.zone" and st.get("zoneNumber"):
         p["target"] = {"type": "hr_zone", "zone": st.get("zoneNumber")}
     return p
@@ -6724,7 +6768,7 @@ def _check_step(p: dict, b: dict, floors: Optional[list]) -> dict:
          "target": None, "result": "sin objetivo"}
     t = p.get("target")
     if t:
-        r["target"] = {k: v for k, v in t.items() if not k.endswith("_mps")}
+        r["target"] = {k: v for k, v in t.items() if not k.endswith("_mps") and v is not None}
         if t["type"] == "pace" and speed:
             if speed < t["lo_mps"]:
                 r["result"] = "más lento"
