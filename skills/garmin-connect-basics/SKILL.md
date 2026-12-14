@@ -71,6 +71,10 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   follows Garmin's data, not the plan.
 - Effective VO2max: `garmin_effective_vo2max` (per run from pace and HR, 30-day value, race
   predictions). Read the trend; heat and altitude lower it.
+- Maps: `garmin_map_tiles` (tiles, max square, max cluster), `garmin_route_map` (one run
+  coloured by HR zone or pace, or all runs overlaid), `garmin_poster` (a year of run shapes).
+  No base map or coordinates; first and last 300 m of each route are cut. Never repeat
+  coordinates or addresses.
 - Form and fatigue: `garmin_fitness_monitor`. Volume: `garmin_running_volume` (rolling km and
   year comparison).
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);

@@ -1030,6 +1030,24 @@
   "properties": {},
   "type": "object"
  },
+ "garmin_map_tiles": {
+  "additionalProperties": false,
+  "properties": {
+   "days": {
+    "default": 3650,
+    "type": "integer"
+   },
+   "include_png": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_new_activities": {
+    "default": 150,
+    "type": "integer"
+   }
+  },
+  "type": "object"
+ },
  "garmin_morning_check": {
   "additionalProperties": false,
   "properties": {
@@ -1044,6 +1062,35 @@
     ],
     "default": null,
     "description": "Fecha ISO 'YYYY-MM-DD'. Por defecto hoy."
+   }
+  },
+  "type": "object"
+ },
+ "garmin_poster": {
+  "additionalProperties": false,
+  "properties": {
+   "include_png": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_new_activities": {
+    "default": 200,
+    "type": "integer"
+   },
+   "privacy_m": {
+    "default": 300,
+    "type": "integer"
+   },
+   "year": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
    }
   },
   "type": "object"
@@ -1098,6 +1145,43 @@
    "scheduled_id",
    "new_date"
   ],
+  "type": "object"
+ },
+ "garmin_route_map": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "color_by": {
+    "default": "hr_zone",
+    "type": "string"
+   },
+   "days": {
+    "default": 90,
+    "type": "integer"
+   },
+   "include_png": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_new_activities": {
+    "default": 120,
+    "type": "integer"
+   },
+   "privacy_m": {
+    "default": 300,
+    "type": "integer"
+   }
+  },
   "type": "object"
  },
  "garmin_running_volume": {

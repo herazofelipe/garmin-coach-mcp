@@ -28,6 +28,7 @@ Autenticación Claude -> servidor:
 
 from __future__ import annotations
 
+import base64
 import difflib
 import functools
 import json
@@ -6651,6 +6652,492 @@ def garmin_running_volume(years: int = 3) -> dict:
                                                  if prev else None),
                 "note": "Solo carreras (calle, pista, trail y cinta). km a la misma fecha = del "
                         "1 de enero al mismo día y mes de hoy en cada año."}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
+# Herramientas — mapas: cuadrículas, rutas, recorridos coloreados y pósters (LECTURA)
+# --------------------------------------------------------------------------- #
+# Las rutas salen de la serie GPS de cada actividad (get_activity_details). Privacidad: las
+# imágenes no llevan mapa de fondo ni coordenadas, y a cada ruta se le quitan los primeros y
+# los últimos privacy_m metros (300 por defecto) para no marcar dónde empiezas y terminas. Las
+# respuestas en texto nunca llevan coordenadas ni números de cuadrícula, solo conteos. Las
+# imágenes solo viajan dentro del conector (ruta secreta): no hay otra dirección pública.
+# Cuadrículas (como VeloViewer / Statshunters): cuadros del mapa a zoom 14 (unos 2,4 km de lado
+# en el ecuador) por los que pasó al menos una carrera; el cuadrado más grande totalmente
+# visitado (max square) y el grupo más grande de cuadros visitados cuyos 4 vecinos también lo
+# están (max cluster).
+MAP_ZOOM = 14
+MAP_PRIVACY_M = 300
+MAP_TRACK_POINTS = 400          # puntos guardados por actividad (para cuadrículas y rutas)
+MAP_AREA_KM = 25                # zona principal: radio alrededor del centro de tus carreras
+MAP_RUN_TYPES = POWER_RUN_TYPES
+_track_cache: dict[str, list[tuple[float, float]]] = {}
+_MAP_BG = (16, 18, 22)
+
+
+def _points_from_details(details: dict) -> list[dict]:
+    """Puntos GPS con velocidad y FC de get_activity_details, en orden."""
+    descs = details.get("metricDescriptors") or []
+    rows = details.get("activityDetailMetrics") or []
+    idx = {(d.get("key") or "").lower(): d.get("metricsIndex") for d in descs
+           if d.get("key") and d.get("metricsIndex") is not None}
+    la, lo = idx.get("directlatitude"), idx.get("directlongitude")
+    sp = idx.get("directspeed", idx.get("directenhancedspeed"))
+    hr = idx.get("directheartrate")
+    if la is None or lo is None:
+        return []
+
+    def val(m, i):
+        if i is None or i >= len(m):
+            return None
+        v = m[i]
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    out = []
+    for r in rows:
+        m = r.get("metrics") or []
+        lat, lon = val(m, la), val(m, lo)
+        if lat is None or lon is None or (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+            continue
+        if not (-85 < lat < 85 and -180 <= lon <= 180):
+            continue
+        out.append({"lat": lat, "lon": lon, "speed": val(m, sp), "hr": val(m, hr)})
+    return out
+
+
+def _thin(pts: list, n: int) -> list:
+    if len(pts) <= n:
+        return pts
+    step = (len(pts) - 1) / (n - 1)
+    return [pts[round(i * step)] for i in range(n)]
+
+
+def _activity_track(aid: str) -> list[tuple[float, float]]:
+    if aid in _track_cache:
+        return _track_cache[aid]
+    details = _call("get_activity_details", aid, 2000, 0) or {}
+    pts = [(p["lat"], p["lon"]) for p in _points_from_details(details)]
+    track = _thin(pts, MAP_TRACK_POINTS)
+    if len(_track_cache) > 3000:
+        _track_cache.pop(next(iter(_track_cache)))
+    _track_cache[aid] = track
+    return track
+
+
+def _trim_ends(pts: list, meters: float, key=lambda p: (p[0], p[1])) -> list:
+    """Quita los primeros y los últimos `meters` de una ruta (zona de privacidad)."""
+    if meters <= 0 or len(pts) < 3:
+        return pts
+    cum = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        (la1, lo1), (la2, lo2) = key(a), key(b)
+        cum.append(cum[-1] + _haversine_km(la1, lo1, la2, lo2) * 1000)
+    total = cum[-1]
+    if total <= 2 * meters:
+        return []
+    return [p for p, c in zip(pts, cum) if meters <= c <= total - meters]
+
+
+def _merc(lat: float, lon: float) -> tuple[float, float]:
+    """Web Mercator en [0, 1)."""
+    s = math.sin(math.radians(max(-85.0, min(85.0, lat))))
+    return (lon + 180.0) / 360.0, 0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)
+
+
+def _tile_of(lat: float, lon: float, z: int = MAP_ZOOM) -> tuple[int, int]:
+    x, y = _merc(lat, lon)
+    n = 2 ** z
+    return int(x * n), int(y * n)
+
+
+def _tiles_of_track(track: list, z: int = MAP_ZOOM) -> set:
+    """Cuadros por los que pasa la ruta, interpolando entre puntos alejados."""
+    out = set()
+    for i, (lat, lon) in enumerate(track):
+        out.add(_tile_of(lat, lon, z))
+        if i:
+            plat, plon = track[i - 1]
+            d = _haversine_km(plat, plon, lat, lon)
+            steps = int(d / 0.5)
+            for k in range(1, steps + 1):
+                f = k / (steps + 1)
+                out.add(_tile_of(plat + (lat - plat) * f, plon + (lon - plon) * f, z))
+    return out
+
+
+def _max_square(tiles: set) -> tuple[int, Optional[tuple[int, int]]]:
+    """Lado del mayor cuadrado de cuadros visitados y su esquina inferior derecha."""
+    best, corner, dp = 0, None, {}
+    for x, y in sorted(tiles, key=lambda t: (t[1], t[0])):
+        v = 1 + min(dp.get((x - 1, y), 0), dp.get((x, y - 1), 0), dp.get((x - 1, y - 1), 0))
+        dp[(x, y)] = v
+        if v > best:
+            best, corner = v, (x, y)
+    return best, corner
+
+
+def _max_cluster(tiles: set) -> set:
+    """Mayor grupo conectado de cuadros con sus 4 vecinos visitados."""
+    inner = {t for t in tiles if all((t[0] + dx, t[1] + dy) in tiles
+                                     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))}
+    best, seen = set(), set()
+    for t in inner:
+        if t in seen:
+            continue
+        comp, stack = set(), [t]
+        seen.add(t)
+        while stack:
+            c = stack.pop()
+            comp.add(c)
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nb = (c[0] + dx, c[1] + dy)
+                if nb in inner and nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        if len(comp) > len(best):
+            best = comp
+    return best
+
+
+def _main_area(tracks: list, km: float = MAP_AREA_KM) -> tuple[list, int]:
+    """Rutas cuyo centro cae a menos de `km` del centro (mediana) de todas: tu zona habitual.
+    Devuelve (rutas dentro, cuántas quedaron fuera). Así un viaje no encoge el dibujo."""
+    cents = [(sum(p[0] for p in t) / len(t), sum(p[1] for p in t) / len(t)) for t in tracks if t]
+    if not cents:
+        return [], 0
+    mlat = sorted(c[0] for c in cents)[len(cents) // 2]
+    mlon = sorted(c[1] for c in cents)[len(cents) // 2]
+    inside = [t for t, c in zip([t for t in tracks if t], cents)
+              if _haversine_km(mlat, mlon, c[0], c[1]) <= km]
+    return inside, len(cents) - len(inside)
+
+
+class _Frame:
+    """Proyección de un conjunto de puntos a un lienzo de W x H con margen."""
+
+    def __init__(self, pts: list, w: int, h: int, pad: int):
+        xs, ys = zip(*[_merc(la, lo) for la, lo in pts])
+        self.x0, self.x1, self.y0, self.y1 = min(xs), max(xs), min(ys), max(ys)
+        self.scale = min((w - 2 * pad) / max(self.x1 - self.x0, 1e-9),
+                         (h - 2 * pad) / max(self.y1 - self.y0, 1e-9))
+        self.ox = pad + ((w - 2 * pad) - (self.x1 - self.x0) * self.scale) / 2
+        self.oy = pad + ((h - 2 * pad) - (self.y1 - self.y0) * self.scale) / 2
+
+    def xy(self, lat: float, lon: float) -> tuple[float, float]:
+        x, y = _merc(lat, lon)
+        return self.ox + (x - self.x0) * self.scale, self.oy + (y - self.y0) * self.scale
+
+
+def _png(img) -> bytes:
+    import io
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _plain(text: str) -> str:
+    """Sin tildes: la fuente que trae Pillow no tiene esas letras."""
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+
+
+def _font(size: int):
+    from PIL import ImageFont
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:  # noqa: BLE001
+        return ImageFont.load_default()
+
+
+def _image_result(png: bytes, info: dict, include_png: bool) -> Any:
+    """Para el chat: la imagen y el resumen. Para el tablero (include_png=true): el resumen con
+    el PNG en base64, que la página muestra y deja guardar."""
+    info = {**info, "image_kb": round(len(png) / 1024)}
+    if include_png:
+        return {**info, "png_base64": base64.b64encode(png).decode("ascii")}
+    from fastmcp.utilities.types import Image
+    return [Image(data=png, format="png"), info]
+
+
+def _map_runs(days: int) -> list[dict]:
+    end = _date.fromisoformat(_d(None))
+    acts = _call("get_activities_by_date", (end - timedelta(days=days)).isoformat(),
+                 end.isoformat(), "running") or []
+    runs = [a for a in acts if ((a.get("activityType") or {}).get("typeKey")) in MAP_RUN_TYPES
+            and (a.get("distance") or 0) > 0]
+    runs.sort(key=lambda a: str(a.get("startTimeLocal") or ""), reverse=True)
+    return runs
+
+
+def _load_tracks(runs: list, limit: int) -> tuple[list, int, int]:
+    """(lista de (actividad, ruta)), errores, cuántas no se leyeron por el límite. Primero las
+    que ya están en memoria (gratis), luego las más recientes."""
+    cached = [a for a in runs if str(a.get("activityId")) in _track_cache]
+    fresh = [a for a in runs if str(a.get("activityId")) not in _track_cache][:limit]
+    out, errors = [], 0
+    for a in cached + fresh:
+        try:
+            t = _activity_track(str(a.get("activityId")))
+        except Exception:  # noqa: BLE001
+            errors += 1
+            continue
+        if len(t) >= 2:
+            out.append((a, t))
+    return out, errors, max(0, len(runs) - len(cached) - len(fresh))
+
+
+@_bg_tool(name="garmin_map_tiles",
+          annotations={"title": "Cuadrículas del mapa (explorador)", **_RO})
+def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
+                     include_png: bool = False) -> Any:
+    """Contador de cuadrículas, como VeloViewer o Statshunters: cuántos cuadros del mapa (zoom
+    14, unos 2,4 km de lado) has pisado corriendo en el periodo (days: 30 a 7300), los nuevos
+    de los últimos 30 días y de este año, el cuadrado más grande totalmente visitado y el grupo
+    más grande de cuadros rodeados (max cluster), con una imagen de tu zona habitual (sin
+    mapa de fondo). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
+    400): las demás se suman en las siguientes llamadas. include_png=true devuelve el PNG en
+    base64 (para el tablero) en vez de la imagen. Solo lectura."""
+    try:
+        from PIL import Image as PILImage, ImageDraw
+        days = max(30, min(int(days), 7300))
+        max_new = max(10, min(int(max_new_activities), 400))
+        runs = _map_runs(days)
+        loaded, errors, pending = _load_tracks(runs, max_new)
+        if not loaded:
+            return {"error": "No encontré carreras con GPS en el periodo."}
+        end = _date.fromisoformat(_d(None))
+        d30, y0 = (end - timedelta(days=29)).isoformat(), f"{end.year}-01-01"
+        all_t, before30, beforeyr = set(), set(), set()
+        for a, t in sorted(loaded, key=lambda x: str(x[0].get("startTimeLocal") or "")):
+            ts = _tiles_of_track(t)
+            day = str(a.get("startTimeLocal") or "")[:10]
+            all_t |= ts
+            if day < d30:
+                before30 |= ts
+            if day < y0:
+                beforeyr |= ts
+        side, corner = _max_square(all_t)
+        cluster = _max_cluster(all_t)
+        # Imagen: cuadros de la zona habitual
+        inside, outside = _main_area([t for _, t in loaded])
+        area_tiles = set().union(*[_tiles_of_track(t) for t in inside]) if inside else all_t
+        W = H = 1000
+        xs = [x for x, _ in area_tiles]
+        ys = [y for _, y in area_tiles]
+        nx, ny = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+        cell = max(2, min((W - 60) // nx, (H - 60) // ny))
+        ox = (W - nx * cell) // 2 - min(xs) * cell
+        oy = (H - ny * cell) // 2 - min(ys) * cell
+        img = PILImage.new("RGB", (W, H), _MAP_BG)
+        dr = ImageDraw.Draw(img)
+        for (x, y) in area_tiles:
+            col = (232, 143, 60) if (x, y) in cluster else (60, 150, 120)
+            dr.rectangle([ox + x * cell + 1, oy + y * cell + 1,
+                          ox + (x + 1) * cell - 1, oy + (y + 1) * cell - 1], fill=col)
+        if side and corner and corner in area_tiles:
+            cx, cy = corner
+            dr.rectangle([ox + (cx - side + 1) * cell, oy + (cy - side + 1) * cell,
+                          ox + (cx + 1) * cell, oy + (cy + 1) * cell],
+                         outline=(245, 245, 245), width=3)
+        f = _font(26)
+        dr.text((24, 20), f"{len(all_t)} cuadros · max square {side}x{side} · "
+                          f"max cluster {len(cluster)}", fill=(235, 235, 235), font=f)
+        dr.text((24, H - 44), "verde: visitado · naranja: max cluster · marco: max square",
+                fill=(150, 150, 150), font=_font(20))
+        info = {"period_days": days, "zoom": MAP_ZOOM, "tiles": len(all_t),
+                "new_last_30_days": len(all_t - before30),
+                "new_this_year": len(all_t - beforeyr),
+                "max_square": side, "max_cluster": len(cluster),
+                "runs_with_gps": len(loaded), "runs_in_period": len(runs),
+                "runs_pending": pending, "runs_outside_main_area_in_image": outside,
+                "note": ("Cuadros de zoom 14 (unos 2,4 km de lado), como VeloViewer. La imagen "
+                         "muestra tu zona habitual sin mapa de fondo; los conteos usan todas "
+                         "las carreras leídas. " + (f"Faltan {pending} carreras por leer: se "
+                         "suman en la siguiente llamada." if pending else ""))}
+        if errors:
+            info["errors"] = errors
+        return _image_result(_png(img), info, include_png)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+def _hr_zone_floors() -> Optional[list]:
+    try:
+        _, cur = _zones_and_entry("RUNNING")
+        floors = [_num(v) for v in _zone_view(cur)["zone_floors"]]
+        return floors if all(floors) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_ZONE_RGB = ((150, 150, 150), (62, 131, 248), (48, 164, 108), (245, 165, 36), (229, 72, 77))
+_PACE_RGB = ((62, 131, 248), (48, 164, 108), (245, 200, 36), (245, 120, 36), (229, 72, 77))
+
+
+def _lerp_rgb(stops, f: float) -> tuple:
+    f = max(0.0, min(1.0, f)) * (len(stops) - 1)
+    i = min(int(f), len(stops) - 2)
+    t = f - i
+    return tuple(int(stops[i][k] + (stops[i + 1][k] - stops[i][k]) * t) for k in range(3))
+
+
+@_bg_tool(name="garmin_route_map",
+          annotations={"title": "Mapa de rutas y recorrido coloreado", **_RO})
+def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone",
+                     days: int = 90, privacy_m: int = MAP_PRIVACY_M,
+                     max_new_activities: int = 120, include_png: bool = False) -> Any:
+    """Con activity_id: el recorrido de esa carrera coloreado por zona de FC de Garmin
+    (color_by="hr_zone") o por ritmo (color_by="pace", azul lento a rojo rápido). Sin
+    activity_id: todas tus rutas del periodo (days: 7 a 3650) superpuestas, más brillantes
+    donde más corres, en tu zona habitual. Sin mapa de fondo; a cada ruta se le quitan los
+    primeros y últimos privacy_m metros (0 a 2000, 300 por defecto). include_png=true
+    devuelve el PNG en base64 (para el tablero) en vez de la imagen. Solo lectura."""
+    try:
+        from PIL import Image as PILImage, ImageChops, ImageDraw
+        privacy_m = max(0, min(int(privacy_m), 2000))
+        if activity_id:
+            aid = str(activity_id).strip()
+            if not aid.isdigit():
+                return {"error": "activity_id debe ser el número de la actividad."}
+            details = _call("get_activity_details", aid, 2000, 0) or {}
+            pts = _trim_ends(_points_from_details(details), privacy_m,
+                             key=lambda p: (p["lat"], p["lon"]))
+            if len(pts) < 2:
+                return {"error": "Esta actividad no tiene GPS suficiente (¿cinta?) o es más "
+                                 "corta que la zona de privacidad."}
+            mode = "pace" if color_by == "pace" else "hr_zone"
+            floors = _hr_zone_floors() if mode == "hr_zone" else None
+            if mode == "hr_zone" and not floors:
+                mode = "pace"
+            speeds = sorted(p["speed"] for p in pts if p["speed"])
+            lo_s = speeds[int(len(speeds) * 0.05)] if speeds else 0
+            hi_s = speeds[int(len(speeds) * 0.95) - 1] if speeds else 1
+            S, W = 2, 1000
+            fr = _Frame([(p["lat"], p["lon"]) for p in pts], W * S, W * S, 60 * S)
+            img = PILImage.new("RGB", (W * S, W * S), _MAP_BG)
+            dr = ImageDraw.Draw(img)
+            counts = [0] * 5
+            for a, b in zip(pts, pts[1:]):
+                if mode == "hr_zone":
+                    hr = b["hr"] or a["hr"]
+                    z = sum(1 for f in floors if hr and hr >= f) - 1 if hr else -1
+                    z = max(0, min(4, z))
+                    col = _ZONE_RGB[z]
+                    counts[z] += 1
+                else:
+                    sp = b["speed"] or a["speed"] or lo_s
+                    col = _lerp_rgb(_PACE_RGB, (sp - lo_s) / max(hi_s - lo_s, 1e-6))
+                dr.line([fr.xy(a["lat"], a["lon"]), fr.xy(b["lat"], b["lon"])],
+                        fill=col, width=7 * S, joint="curve")
+            img = img.resize((W, W), PILImage.LANCZOS)
+            dr = ImageDraw.Draw(img)
+            if mode == "hr_zone":
+                x = 24
+                for i, c in enumerate(_ZONE_RGB):
+                    dr.rectangle([x, W - 40, x + 18, W - 22], fill=c)
+                    dr.text((x + 24, W - 44), f"Z{i + 1}", fill=(200, 200, 200), font=_font(20))
+                    x += 80
+            else:
+                dr.text((24, W - 44), _plain(f"azul {_pace(lo_s)}/km a rojo {_pace(hi_s)}/km"),
+                        fill=(200, 200, 200), font=_font(20))
+            info = {"activity_id": aid, "color_by": mode, "privacy_m": privacy_m,
+                    "points": len(pts)}
+            if mode == "hr_zone":
+                tot = sum(counts) or 1
+                info["share_by_zone_pct"] = {f"Z{i + 1}": round(c / tot * 100) for i, c
+                                             in enumerate(counts)}
+            return _image_result(_png(img), info, include_png)
+        days = max(7, min(int(days), 3650))
+        runs = _map_runs(days)
+        loaded, errors, pending = _load_tracks(runs, max(10, min(int(max_new_activities), 400)))
+        tracks = [_trim_ends(t, privacy_m) for _, t in loaded]
+        inside, outside = _main_area([t for t in tracks if len(t) >= 2])
+        if not inside:
+            return {"error": "No encontré carreras con GPS en el periodo."}
+        W = 1000
+        fr = _Frame([p for t in inside for p in t], W, W, 50)
+        acc = PILImage.new("L", (W, W), 0)
+        step = max(18, min(90, int(900 / max(1, len(inside)) + 18)))
+        for t in inside:
+            layer = PILImage.new("L", (W, W), 0)
+            ImageDraw.Draw(layer).line([fr.xy(la, lo) for la, lo in t], fill=step, width=3,
+                                       joint="curve")
+            acc = ImageChops.add(acc, layer)
+        lut = [_lerp_rgb((_MAP_BG, (120, 40, 20), (240, 110, 40), (255, 200, 90),
+                          (255, 250, 230)), v / 255) for v in range(256)]
+        img = PILImage.merge("RGB", [acc.point([c[k] for c in lut]) for k in range(3)])
+        ImageDraw.Draw(img).text((24, 20), _plain(f"{len(inside)} carreras · últimos {days} días"),
+                                 fill=(235, 235, 235), font=_font(26))
+        info = {"period_days": days, "runs_drawn": len(inside),
+                "runs_outside_main_area": outside, "runs_pending": pending,
+                "privacy_m": privacy_m,
+                "note": "Más brillante = más veces por ahí. Sin mapa de fondo."}
+        if errors:
+            info["errors"] = errors
+        return _image_result(_png(img), info, include_png)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@_bg_tool(name="garmin_poster",
+          annotations={"title": "Póster de tus carreras", **_RO})
+def garmin_poster(year: Optional[int] = None, privacy_m: int = MAP_PRIVACY_M,
+                  max_new_activities: int = 200, include_png: bool = False) -> Any:
+    """Póster del año (year: por defecto el actual): la forma de cada carrera con GPS en una
+    cuadrícula, con su fecha y km, y el total del año arriba (2000 px de ancho; en el tablero
+    se puede guardar). Sin mapa de fondo; a cada ruta se le quitan los primeros y
+    últimos privacy_m metros. include_png=true devuelve el PNG en base64. Solo lectura."""
+    try:
+        from PIL import Image as PILImage, ImageDraw
+        end = _date.fromisoformat(_d(None))
+        year = int(year or end.year)
+        if not 2000 <= year <= end.year:
+            return {"error": "Año fuera de rango."}
+        privacy_m = max(0, min(int(privacy_m), 2000))
+        stop = min(end, _date(year, 12, 31))
+        acts = _call("get_activities_by_date", f"{year}-01-01", stop.isoformat(),
+                     "running") or []
+        runs = [a for a in acts if ((a.get("activityType") or {}).get("typeKey"))
+                in MAP_RUN_TYPES and (a.get("distance") or 0) > 0]
+        total_km = sum((a.get("distance") or 0) for a in acts) / 1000
+        loaded, errors, pending = _load_tracks(runs, max(10, min(int(max_new_activities), 400)))
+        loaded.sort(key=lambda x: str(x[0].get("startTimeLocal") or ""))
+        shapes = [(a, _trim_ends(t, privacy_m)) for a, t in loaded]
+        shapes = [(a, t) for a, t in shapes if len(t) >= 2]
+        if not shapes:
+            return {"error": "No encontré carreras con GPS ese año."}
+        W, pad, head = 2000, 80, 260
+        cols = max(4, min(12, math.ceil(math.sqrt(len(shapes) * 0.8))))
+        cell = (W - 2 * pad) // cols
+        rows = math.ceil(len(shapes) / cols)
+        H = head + rows * cell + pad
+        img = PILImage.new("RGB", (W, H), _MAP_BG)
+        dr = ImageDraw.Draw(img)
+        dr.text((pad, 70), str(year), fill=(245, 245, 245), font=_font(110))
+        dr.text((pad + 320, 95), f"{total_km:,.0f} km · {len(acts)} carreras".replace(",", "."),
+                fill=(200, 200, 200), font=_font(48))
+        lab = _font(max(14, cell // 11))
+        for i, (a, t) in enumerate(shapes):
+            r, c = divmod(i, cols)
+            x0, y0 = pad + c * cell, head + r * cell
+            fr = _Frame(t, cell, int(cell * 0.82), int(cell * 0.12))
+            dr.line([(x0 + x, y0 + y) for x, y in (fr.xy(la, lo) for la, lo in t)],
+                    fill=(240, 140, 60), width=max(2, cell // 70), joint="curve")
+            day = str(a.get("startTimeLocal") or "")[5:10].replace("-", "/")
+            km = (a.get("distance") or 0) / 1000
+            dr.text((x0 + cell * 0.12, y0 + cell * 0.82), f"{day} · {km:.1f} km".replace(".", ","),
+                    fill=(150, 150, 150), font=lab)
+        info = {"year": year, "runs_in_poster": len(shapes), "runs_in_year": len(acts),
+                "km_year": round(total_km, 1), "runs_pending": pending, "privacy_m": privacy_m,
+                "size_px": [W, H],
+                "note": ("Cinta y carreras sin GPS no tienen forma: cuentan en el total pero no "
+                         "en la cuadrícula." + (f" Faltan {pending} por leer: vuelve a "
+                         "llamar." if pending else ""))}
+        if errors:
+            info["errors"] = errors
+        return _image_result(_png(img), info, include_png)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 

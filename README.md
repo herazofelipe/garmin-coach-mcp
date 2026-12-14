@@ -84,6 +84,7 @@ bundle includes the two skills for $8 instead of $10.
 | Effective VO2max | `garmin_effective_vo2max`: VO2max per run from grade-adjusted pace and HR (Daniels and Gilbert; Swain), 30-day value and weekly trend, Garmin's VO2max beside it, race predictions for 5 km to marathon, calibrated with races marked in Garmin |
 | Fitness monitor | `garmin_fitness_monitor`: fitness (42 d), fatigue (7 d), form % with its zone, acute:chronic ratio, monotony and strain (Foster), weekly table |
 | Running volume | `garmin_running_volume`: rolling 7, 28 and 365-day km, last 12 weeks, and year comparison (km to date, by month, cumulative week by week) |
+| Maps | `garmin_map_tiles` (zoom-14 tiles run through, new ones, max square and max cluster), `garmin_route_map` (one run coloured by HR zone or pace, or all runs of a period overlaid), `garmin_poster` (a year as a grid of run shapes). PNG images with no base map or coordinates; the first and last 300 m of each route are cut for privacy. Images travel only through the connector: no other public address |
 | Quality sessions | `garmin_quality_sessions`: each run labelled race, intervals, threshold, tempo or easy (with the reason), long runs, weekly quality count, easy/moderate/hard split and back-to-back hard days |
 
 **Session weather** (`include_weather=true` in the activity analysis): Garmin uses its nearest
