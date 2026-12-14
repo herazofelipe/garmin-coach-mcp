@@ -172,5 +172,17 @@ def test_activity_summary_shows_logged_effort_or_none(m):
          "summaryDTO": {"directWorkoutRpe": 70, "directWorkoutFeel": 75}}
     s = m._slim_activity(a)
     assert s["rpe"] == 7.0 and s["feel"] == "bien"
-    s = m._slim_activity({"activityId": 2, "distance": 5000, "duration": 1500})
-    assert s["rpe"] is None and s["feel"] is None
+    s = m._slim_activity({"activityId": 2, "distance": 5000, "duration": 1500,
+                          "summaryDTO": {}})
+    assert s["rpe"] is None and s["feel"] is None            # detail without effort: ask
+    s = m._slim_activity({"activityId": 3, "distance": 5000, "duration": 1500})
+    assert "rpe" not in s                                       # list entry: unknown, not empty
+    s = m._slim_activity({"activityId": 4, "summaryDTO": {}, "metadataDTO": {"workoutRpe": 60}})
+    assert s["rpe"] == 6.0
+
+
+def test_last_activity_reads_effort_from_the_detail(m, fake_garmin):
+    fake_garmin({"get_last_activity": {"activityId": 9, "distance": 5000, "duration": 1500},
+                 "get_activity": lambda aid: {"summaryDTO": {"directWorkoutRpe": 80}}})
+    r = m.garmin_get_last_activity()
+    assert r["rpe"] == 8.0 and r["feel"] is None

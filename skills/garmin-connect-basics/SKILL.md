@@ -65,7 +65,8 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - **Always confirm with the user before deleting anything.** Never delete activities.
 - `garmin_update_activity` (name, description, race, perceived effort, feel) and
   `garmin_create_course` also preview first and apply only after the user's yes.
-- After every session, if the activity's `rpe` is empty (not logged on the watch), ask for
+- After every session, if the activity's `rpe` is empty in `garmin_get_last_activity` or
+  `garmin_get_activity_analysis` (the list does not carry it; empty = not logged), ask for
   perceived effort (1-10) and how it felt, say it will be saved on that Garmin activity, and
   save the answer with `garmin_update_activity(apply=true)`. If it is already logged, do not ask.
 - Settings tools (`garmin_set_hr_zones`, `garmin_set_primary_device`,

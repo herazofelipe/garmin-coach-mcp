@@ -193,8 +193,9 @@ mcp = FastMCP(
         "intensidad más que el volumen suave, y si las sensaciones del corredor contradicen "
         "los datos, mandan las sensaciones. Pregunta por las sensaciones solo antes de "
         "sesiones de calidad.\n\n"
-        "ESFUERZO PERCIBIDO: después de cada sesión mira rpe y feel de la actividad (lista o "
-        "análisis). Si rpe está vacío (el corredor no lo registró en el reloj), pregúntale su "
+        "ESFUERZO PERCIBIDO: después de cada sesión mira rpe y feel de la actividad en "
+        "garmin_get_last_activity o garmin_get_activity_analysis (la lista no los trae). Si "
+        "rpe está vacío (el corredor no lo registró en el reloj), pregúntale su "
         "esfuerzo percibido (1-10) y cómo se sintió, dile que quedará guardado en esa actividad "
         "de Garmin, y con su respuesta guárdalo con garmin_update_activity(apply=true). Si ya "
         "lo registró, no preguntes.\n\n"
@@ -718,6 +719,21 @@ def _lthr_pace(speed: Optional[float]) -> Optional[str]:
     return f"{int(sec // 60)}:{int(sec % 60):02d}"
 
 
+def _effort(a: dict) -> dict:
+    """Esfuerzo percibido (1-10) y "cómo te sentiste", como los registra el reloj al final de
+    la actividad o garmin_update_activity. Garmin solo los trae en el DETALLE de la actividad
+    (summaryDTO, o metadataDTO en algunas cuentas), no en la lista: sin detalle no se
+    devuelven las claves (no se sabe); con detalle, None = no registrado y el coach lo pregunta."""
+    s, md = a.get("summaryDTO"), a.get("metadataDTO")
+    if not isinstance(s, dict) and not isinstance(md, dict):
+        return {}
+    s, md = s or {}, md or {}
+    rpe = s.get("directWorkoutRpe", md.get("workoutRpe"))
+    feel = s.get("directWorkoutFeel", md.get("workoutFeel"))
+    return {"rpe": rpe / 10 if isinstance(rpe, (int, float)) and rpe > 0 else None,
+            "feel": _FEEL_NAME.get(feel)}
+
+
 def _slim_activity_raw(a: dict) -> dict:
     """Resumen compacto de una actividad. Acepta tanto el formato plano de la lista de
     actividades como el de get_activity, que anida los datos en 'summaryDTO'."""
@@ -756,11 +772,7 @@ def _slim_activity_raw(a: dict) -> dict:
         "vertical_ratio_pct": g("avgVerticalRatio", "verticalRatio"),
         "stride_length_cm": g("avgStrideLength", "strideLength"),
         "gct_balance": _gct_balance(g(*_GCT_BAL_KEYS)),
-        # Esfuerzo percibido (1-10) y "cómo te sentiste", como los registra el reloj al final
-        # de la actividad o garmin_update_activity. None = no registrado: el coach lo pregunta.
-        "rpe": g("directWorkoutRpe") / 10 if isinstance(g("directWorkoutRpe"), (int, float))
-        else None,
-        "feel": _FEEL_NAME.get(g("directWorkoutFeel")),
+        **_effort(a),
     }
 
 
@@ -1350,7 +1362,13 @@ def garmin_get_last_activity() -> dict:
         a = _call("get_last_activity")
         if not a:
             return {"error": "No se encontraron actividades."}
-        return _slim_activity(a)
+        out = _slim_activity(a)
+        if "rpe" not in out and out.get("activity_id"):
+            try:   # el esfuerzo percibido solo viene en el detalle de la actividad
+                out.update(_effort(_call("get_activity", str(out["activity_id"])) or {}))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
