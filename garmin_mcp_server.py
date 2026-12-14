@@ -5383,9 +5383,12 @@ def _course_view(c: dict) -> dict:
     def first(*keys):
         return next((c[k] for k in keys if c.get(k) is not None), None)
 
-    at = c.get("activityType")
-    type_id = first("activityTypePk", "activityTypeId")
-    if type_id is None and isinstance(at, dict):
+    # El tipo puede venir como número o como objeto {typeId, typeKey, ...}, según el campo.
+    at = next((v for v in (c.get("activityType"), c.get("activityTypeId"),
+                           c.get("activityTypePk")) if isinstance(v, dict)), None)
+    type_id = next((v for v in (c.get("activityTypePk"), c.get("activityTypeId"))
+                    if isinstance(v, int) and not isinstance(v, bool)), None)
+    if type_id is None and at:
         type_id = at.get("typeId")
     view = {"course_id": c.get("courseId"), "name": c.get("courseName"),
             "distance_km": r(first("distanceMeter", "distanceInMeters"), 1000),

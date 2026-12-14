@@ -125,6 +125,15 @@ def test_list_courses_reads_the_list_shape(m, fake_garmin):
     assert "points" not in c
 
 
+def test_list_courses_type_as_object_in_type_id_field(m, fake_garmin):
+    # En vivo Garmin pone el objeto del tipo dentro del campo del id: se saca el número.
+    row = {"courseId": 3, "courseName": "H", "distanceInMeters": 1000.0,
+           "activityTypeId": {"typeId": 3, "typeKey": "hiking", "parentTypeId": 17}}
+    fake_garmin({"get_courses": {"coursesForUser": [row]}})
+    c = m.garmin_list_courses()["courses"][0]
+    assert c["activity_type_id"] == 3 and c["activity_type"] == "hiking"
+
+
 # ---- sleep → performance -------------------------------------------------------- #
 def _runs_and_nights(effect_mpm):
     runs, nights = [], {}
