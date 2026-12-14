@@ -112,6 +112,19 @@ def test_list_courses(m, fake_garmin):
     assert r["count"] == 1 and r["courses"][0]["distance_km"] == 5.0
 
 
+def test_list_courses_reads_the_list_shape(m, fake_garmin):
+    # Lo que devuelve /course-service/course/owner/{name}: otros nombres de campo y sin
+    # puntos. Antes salía todo en null.
+    row = {"courseId": 9, "courseName": "Loop", "distanceInMeters": 12345.6,
+           "elevationGainInMeters": 432.1, "elevationLossInMeters": 430.0,
+           "activityType": {"typeId": 6, "typeKey": "trail_running", "parentTypeId": 1}}
+    fake_garmin({"get_courses": {"coursesForUser": [row]}})
+    c = m.garmin_list_courses()["courses"][0]
+    assert c["distance_km"] == 12.35 and c["elevation_gain_m"] == 432.1
+    assert c["activity_type_id"] == 6 and c["activity_type"] == "trail_running"
+    assert "points" not in c
+
+
 # ---- sleep → performance -------------------------------------------------------- #
 def _runs_and_nights(effect_mpm):
     runs, nights = [], {}

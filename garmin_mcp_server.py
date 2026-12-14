@@ -5373,13 +5373,30 @@ def _course_from_points(pts: list, name: str, type_id: int,
 
 
 def _course_view(c: dict) -> dict:
+    """Vista corta de una ruta. Garmin usa dos formas: la ruta completa (get_course y la
+    que se construye aquí: distanceMeter, elevationGainMeter, activityTypePk, geoPoints) y
+    la fila de la lista (get_courses → coursesForUser: distanceInMeters,
+    elevationGainInMeters, activityType.typeId, sin puntos). Se leen las dos."""
     def r(v, k=1):
         return round(v / k, 2) if isinstance(v, (int, float)) else None
-    return {"course_id": c.get("courseId"), "name": c.get("courseName"),
-            "distance_km": r(c.get("distanceMeter"), 1000),
-            "elevation_gain_m": r(c.get("elevationGainMeter")),
-            "activity_type_id": c.get("activityTypePk"),
-            "points": len(c.get("geoPoints") or []) or None}
+
+    def first(*keys):
+        return next((c[k] for k in keys if c.get(k) is not None), None)
+
+    at = c.get("activityType")
+    type_id = first("activityTypePk", "activityTypeId")
+    if type_id is None and isinstance(at, dict):
+        type_id = at.get("typeId")
+    view = {"course_id": c.get("courseId"), "name": c.get("courseName"),
+            "distance_km": r(first("distanceMeter", "distanceInMeters"), 1000),
+            "elevation_gain_m": r(first("elevationGainMeter", "elevationGainInMeters")),
+            "activity_type_id": type_id}
+    if isinstance(at, dict) and at.get("typeKey"):
+        view["activity_type"] = at["typeKey"]
+    # La lista no trae los puntos: solo se informan cuando existen (no como null).
+    if c.get("geoPoints"):
+        view["points"] = len(c["geoPoints"])
+    return view
 
 
 @mcp.tool(name="garmin_list_courses",
