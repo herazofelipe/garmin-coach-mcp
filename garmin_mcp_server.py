@@ -5608,6 +5608,189 @@ def garmin_sleep_performance(days: int = 120, metric: str = "sleep_score") -> di
 
 
 # --------------------------------------------------------------------------- #
+# Herramientas — curva de potencia de carrera (LECTURA)
+# --------------------------------------------------------------------------- #
+# Mejor potencia media de cada duración en las carreras del periodo, calculada en el
+# servidor con la serie de cada actividad (get_activity_details). Garmin no tiene un
+# reporte de curva de potencia de carrera que se pueda leer, así que se recorre cada
+# carrera con potencia y se guarda el resultado en memoria por actividad (una actividad
+# ya registrada no cambia). Potencia crítica: modelo de 2 parámetros (Monod y Scherrer
+# 1965), P = W'/t + CP, ajustado con las mejores marcas de 3 a 20 min.
+POWER_DURATIONS = (60, 180, 300, 600, 1200, 1800, 3600)
+POWER_CP_RANGE = (180, 1200)
+POWER_GAP_S = 15          # un hueco mayor (pausa) corta la serie: ninguna ventana lo cruza
+POWER_MAX_W = 2000
+POWER_RECENT_DAYS = 42
+POWER_RUN_TYPES = ("running", "trail_running", "track_running", "street_running",
+                   "ultra_run", "virtual_run")
+_power_cache: dict[str, dict] = {}
+
+
+def _dur_label(s: int) -> str:
+    return f"{s // 60} min" if s % 60 == 0 else f"{s} s"
+
+
+def _power_bests(t: list, p: list, durations=POWER_DURATIONS) -> dict:
+    """Mejor potencia media (W) por duración en una serie. t en segundos, p en vatios.
+    Cada muestra vale hasta la siguiente; una pausa de más de POWER_GAP_S corta la serie."""
+    pts = sorted((float(a), float(b)) for a, b in zip(t, p)
+                 if isinstance(a, (int, float)) and isinstance(b, (int, float))
+                 and not isinstance(b, bool) and 0 <= b <= POWER_MAX_W)
+    segs, cur = [], []
+    for a, b in pts:
+        if cur and a - cur[-1][0] > POWER_GAP_S:
+            segs.append(cur)
+            cur = []
+        if not cur or a > cur[-1][0]:
+            cur.append((a, b))
+    if cur:
+        segs.append(cur)
+    best: dict[int, float] = {}
+    for seg in segs:
+        if len(seg) < 2:
+            continue
+        ts = [a for a, _ in seg]
+        energy = [0.0]
+        for k in range(1, len(seg)):
+            energy.append(energy[-1] + seg[k - 1][1] * (ts[k] - ts[k - 1]))
+        for d in durations:
+            if ts[-1] - ts[0] < d:
+                continue
+            j, top = 0, None
+            for i in range(len(ts)):
+                while j < len(ts) and ts[j] - ts[i] < d:
+                    j += 1
+                if j >= len(ts):
+                    break
+                avg = (energy[j] - energy[i]) / (ts[j] - ts[i])
+                top = avg if top is None or avg > top else top
+            if top is not None and top > best.get(d, -1):
+                best[d] = top
+    return {d: round(v) for d, v in best.items()}
+
+
+def _critical_power(bests: dict) -> Optional[dict]:
+    """CP y W' por regresión lineal de P frente a 1/t con las mejores marcas de 3-20 min."""
+    pts = [(1.0 / d, w) for d, w in bests.items()
+           if POWER_CP_RANGE[0] <= d <= POWER_CP_RANGE[1] and w]
+    if len(pts) < 3:
+        return None
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    if sxx <= 0:
+        return None
+    slope = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    cp = my - slope * mx
+    ss_tot = sum((y - my) ** 2 for _, y in pts)
+    ss_res = sum((y - (cp + slope * x)) ** 2 for x, y in pts)
+    if cp <= 0 or slope <= 0:
+        return None
+    return {"cp_w": round(cp), "w_prime_kj": round(slope / 1000, 1),
+            "r2": round(1 - ss_res / ss_tot, 3) if ss_tot > 0 else None,
+            "from_durations": [_dur_label(d) for d in sorted(bests)
+                               if POWER_CP_RANGE[0] <= d <= POWER_CP_RANGE[1]]}
+
+
+def _activity_power_bests(aid: str) -> dict:
+    if aid in _power_cache:
+        return _power_cache[aid]
+    details = _call("get_activity_details", aid, 2000, 0) or {}
+    _, _, power, t, t_abs, _ = _extract_series(details)
+    tt = t_abs or t
+    bests = _power_bests(tt or [], power or []) if power and tt else {}
+    if len(_power_cache) > 500:
+        _power_cache.pop(next(iter(_power_cache)))
+    _power_cache[aid] = bests
+    return bests
+
+
+@mcp.tool(name="garmin_power_curve",
+          annotations={"title": "Curva de potencia de carrera", "readOnlyHint": True,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+def garmin_power_curve(days: int = 90, include_treadmill: bool = False,
+                       max_activities: int = 30) -> dict:
+    """Curva de potencia de carrera: tu mejor potencia media de 1, 3, 5, 10, 20, 30 y 60
+    min en las carreras del periodo (days: 14 a 365), con fecha y actividad de cada marca,
+    las últimas 6 semanas frente al resto del periodo y la potencia crítica (CP y W')
+    estimada con las marcas de 3 a 20 min. Solo carreras con potencia; la cinta queda
+    fuera salvo include_treadmill=true (su potencia sale del acelerómetro). Analiza hasta
+    max_activities carreras (las más recientes, 5 a 60). Solo lectura.
+
+    Las marcas salen de tus entrenamientos, no de pruebas máximas: una duración que no
+    corriste a tope queda baja, y la CP con ella. Compara solo potencia del mismo sensor.
+    """
+    try:
+        days = max(14, min(int(days), 365))
+        max_activities = max(5, min(int(max_activities), 60))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=days)
+        recent_from = (end - timedelta(days=POWER_RECENT_DAYS)).isoformat()
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+                     "running") or []
+        types = POWER_RUN_TYPES + (("treadmill_running", "indoor_running")
+                                   if include_treadmill else ())
+        runs, skipped = [], {"sin_potencia": 0, "cinta": 0}
+        for a in acts:
+            s = _slim_activity_raw(a)
+            if s.get("type") not in types:
+                skipped["cinta"] += s.get("type") in ("treadmill_running", "indoor_running")
+                continue
+            if not s.get("avg_power_w"):
+                skipped["sin_potencia"] += 1
+                continue
+            runs.append(s)
+        runs.sort(key=lambda s: str(s.get("start_local") or ""), reverse=True)
+        considered = len(runs)
+        runs = runs[:max_activities]
+        best_all: dict[int, dict] = {}
+        best_recent: dict[int, int] = {}
+        best_prev: dict[int, int] = {}
+        errors = 0
+        for s in runs:
+            aid = str(s.get("activity_id"))
+            try:
+                bests = _activity_power_bests(aid)
+            except Exception:  # noqa: BLE001
+                errors += 1
+                continue
+            day = str(s.get("start_local") or "")[:10]
+            for d, w in bests.items():
+                if w > best_all.get(d, {}).get("best_w", -1):
+                    best_all[d] = {"best_w": w, "date": day, "activity_id": aid,
+                                   "name": s.get("name")}
+                bucket = best_recent if day >= recent_from else best_prev
+                bucket[d] = max(bucket.get(d, 0), w)
+        curve = [{"duration": _dur_label(d), "seconds": d, **best_all[d]}
+                 for d in POWER_DURATIONS if d in best_all]
+        trend = []
+        for d in POWER_DURATIONS:
+            r, p = best_recent.get(d), best_prev.get(d)
+            if r or p:
+                trend.append({"duration": _dur_label(d), "last_6_weeks_w": r,
+                              "before_w": p,
+                              "change_pct": round((r - p) / p * 100, 1) if r and p else None})
+        out = {"period": {"start": start.isoformat(), "end": end.isoformat()},
+               "runs_with_power": considered, "runs_analyzed": len(runs) - errors,
+               "skipped": skipped, "curve": curve, "last_6_weeks_vs_before": trend,
+               "critical_power": _critical_power({d: v["best_w"] for d, v in best_all.items()}),
+               "note": ("Marcas de entrenamiento, no pruebas máximas: una duración que no "
+                        "corriste a tope queda baja, y la CP con ella. Compara solo potencia "
+                        "del mismo sensor; viento, cuestas y la altitud la cambian. CP con el "
+                        "modelo de 2 parámetros (Monod y Scherrer 1965; Poole 2016). "
+                        "Indicador de entrenamiento, no un dispositivo médico.")}
+        if considered > len(runs):
+            out["limit_note"] = (f"Se analizaron las {len(runs)} carreras más recientes de "
+                                 f"{considered}; sube max_activities para incluir más.")
+        if errors:
+            out["errors"] = errors
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
 # Herramientas — temperatura de la piel y ciclo menstrual (LECTURA)
 # --------------------------------------------------------------------------- #
 # Temperatura de la piel: Garmin la mide durante el sueño solo en dispositivos con sensor

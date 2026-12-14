@@ -60,6 +60,8 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   only if the user asks (`garmin_set_hr_zones`).
 - Workout names: 30 characters or fewer. Strength: find exact names with
   `garmin_search_exercises`; unilateral exercises need one step per side.
+- Power curve: `garmin_power_curve` (best running power 1-60 min and critical power). The bests
+  come from training, not maximal tests: a duration never run all-out stays low, and so does CP.
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
   do not recreate it. To fix one: confirm with the user, delete the old one, create the new one.
 - **Always confirm with the user before deleting anything.** Never delete activities.

@@ -979,6 +979,24 @@
   },
   "type": "object"
  },
+ "garmin_power_curve": {
+  "additionalProperties": false,
+  "properties": {
+   "days": {
+    "default": 90,
+    "type": "integer"
+   },
+   "include_treadmill": {
+    "default": false,
+    "type": "boolean"
+   },
+   "max_activities": {
+    "default": 30,
+    "type": "integer"
+   }
+  },
+  "type": "object"
+ },
  "garmin_reschedule_workout": {
   "additionalProperties": false,
   "properties": {
