@@ -61,7 +61,7 @@ bundle includes the two skills for $8 instead of $10.
 `garmin_login_colab.ipynb` in Google Colab from your phone. Paste the printed value into
 `GARMIN_TOKENS` in Render. Treat it like a password.
 
-## Tools (50)
+## Tools (55)
 
 | Group | Tools |
 |---|---|
@@ -75,7 +75,9 @@ bundle includes the two skills for $8 instead of $10.
 | Status | training status (load, ACWR, load balance, acclimation, race predictions), calibration (LTHR, threshold pace/power, VO2max, the runner's 5 Garmin HR zones and whether they follow the current threshold), `garmin_threshold_trend` (weekly lactate threshold, change over 4 and 12 weeks, zones check) |
 | Devices & settings | `garmin_device_status` (primary wearable and training device, firmware, last sync of each, sleep schedule; read-only); `garmin_set_hr_zones`, `garmin_set_primary_device`, `garmin_set_sleep_schedule` (change the account: preview first, then `apply=true` with confirmation and read-back) |
 | Strength & swim | session detail, exercise search and validation |
-| Writing | create running/strength/swim workouts, inspect, delete, calendar, schedule/unschedule, gear, set activity gear |
+| Writing | create running/strength/swim workouts, inspect, delete, calendar, schedule/unschedule, `garmin_reschedule_workout` (move a session in one step), gear, set activity gear, `garmin_update_activity` (name, description, race, perceived effort, how it felt) |
+| Courses | `garmin_list_courses`; `garmin_create_course` saves a past activity's route or a GPX as a private course to follow on the watch |
+| Sleep and performance | `garmin_sleep_performance`: pace at the same heart rate after your best third of nights against your worst third |
 
 **Session weather** (`include_weather=true` in the activity analysis): Garmin uses its nearest
 weather station, which can be tens of km away. The server also queries Open-Meteo at the run's
@@ -120,6 +122,17 @@ with the tools; any folder you add under `skills/` with a valid `SKILL.md` is pu
 
 Tool descriptions are in Spanish; Claude answers in your language anyway. What each
 calculation is based on is in [REFERENCES.md](REFERENCES.md).
+
+### Garmin's official Personal API (optional)
+
+Garmin lets each user create a Personal API key for their own data (Garmin Connect →
+Settings → Personal API Key; you accept Garmin's terms once). Add it as
+`GARMIN_PERSONAL_API_KEY` and the reads that API covers (HRV, activities and FIT files, Body
+Battery, VO2 max, steps, stress, HR zones) go through it: the server requests the 24-hour
+token itself and renews it before it expires. If an official read fails, or a request is not
+in that API, the usual session answers; if signing in fails, those reads keep working.
+Writes always use the session. `garmin_account_info` shows whether it is active and how many
+reads it served. If the key leaks, it exposes read-only health data, not your account.
 
 ## Updating
 
@@ -174,6 +187,19 @@ HOST=127.0.0.1 PORT=8000 python garmin_mcp_server.py # MCP at http://127.0.0.1:8
   checks the whole history on every push: tokens, the connector's secret path and personal
   e-mail addresses fail the build. If you fork this repo, keep it on: your own fork is where a
   pasted token would end up.
+
+## Acknowledgments
+
+Ideas and code adapted, with thanks to their authors:
+
+- [garmin/connect-personal-api-python](https://github.com/garmin/connect-personal-api-python)
+  (Apache-2.0): paths and token of Garmin's official Personal API.
+- [Taxuspt/garmin_mcp](https://github.com/Taxuspt/garmin_mcp) (MIT): activity editing
+  (perceived effort, feel, event type) and building courses from GPX.
+- [colincooperio/garmin-mcp](https://github.com/colincooperio/garmin-mcp) (MIT): the idea of
+  comparing performance after the best and the worst nights.
+- [cyberjunky/python-garminconnect](https://github.com/cyberjunky/python-garminconnect): the
+  library the server runs on.
 
 ## License
 

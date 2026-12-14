@@ -178,7 +178,7 @@ mcp = FastMCP(
         "Para trayectorias de varios días (HRV, FC en reposo, sueño, estrés, VO2max, "
         "SpO2, Body Battery, minutos de intensidad) usa garmin_get_trend en vez de "
         "llamar una herramienta diaria repetidas veces. Para MOVER una sesión agendada usa "
-        "garmin_unschedule_workout + garmin_schedule_workout (no borres ni recrees la plantilla).\n\n"
+        "garmin_reschedule_workout (no borres ni recrees la plantilla).\n\n"
         "CICLO MENSTRUAL: si la usuaria registra su ciclo en Garmin Connect o su reloj mide "
         "temperatura de la piel, llama a garmin_cycle_insights al planificar la semana o antes "
         "de crear entrenamientos, y aplica sus training_considerations: ajustar por síntomas y "
@@ -382,11 +382,177 @@ def _cause_text(exc: BaseException) -> str:
     return " <- ".join(parts)
 
 
+# ---- API personal oficial de Garmin (lecturas) ----------------------------- #
+# Desde oct 2026 Garmin da a cada usuario una clave de API para leer sus propios datos
+# (Garmin Connect → Configuración → Personal API Key). La clave se crea una vez a mano
+# (hay que aceptar los términos); con ella el servidor pide solo un token que dura 24 h
+# y lo renueva antes de que venza. Usa las mismas rutas que la web de Garmin Connect, así
+# que las respuestas llegan con el mismo formato: las lecturas de la lista de abajo van por
+# la API oficial y, si fallan, por la sesión de siempre. Escrituras y todo lo demás siguen
+# con la sesión de siempre. Rutas y token tomados del cliente oficial de Garmin
+# (github.com/garmin/connect-personal-api-python, Apache-2.0).
+GARMIN_PERSONAL_API_KEY = os.environ.get("GARMIN_PERSONAL_API_KEY")
+_PAPI_BASE = os.environ.get("GARMIN_PERSONAL_API_BASE_URL",
+                            "https://personal.connectapi.garmin.com").rstrip("/")
+_PAPI_TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
+_PAPI_REFRESH_S = 3600          # se renueva si le queda menos de 1 h
+_D = r"\d{4}-\d{2}-\d{2}"
+_PAPI_ROUTES = tuple(re.compile(p) for p in (
+    rf"/hrv-service/hrv/{_D}",
+    rf"/hrv-service/hrv/daily/{_D}/{_D}",
+    r"/activitylist-service/activities/search/activities",
+    r"/activity-service/activity/\d+",
+    r"/activity-service/activity/\d+/workouts",
+    r"/download-service/files/activity/\d+",
+    r"/wellness-service/wellness/bodyBattery/reports/daily",
+    rf"/metrics-service/metrics/maxmet/daily/{_D}/{_D}",
+    rf"/usersummary-service/stats/(steps|stress|hydration)/daily/{_D}/{_D}",
+    rf"/weight-service/weight/range/{_D}/{_D}",
+    rf"/fitnessage-service/fitnessage/v2/{_D}",
+    r"/userprofile-service/userprofile/settings",
+    r"/biometric-service/heartRateZones/v2",
+    rf"/periodichealth-service/menstrualcycle/(summary|dayview)/{_D}",
+    rf"/wellness-service/wellness/daily/spo2acclimation/{_D}",
+))
+_papi_lock = threading.Lock()
+_papi_token: dict[str, Any] = {"value": None, "exp": 0.0, "at": None}
+_papi_stats: dict[str, Any] = {"official": 0, "fallback": 0, "last_error": None}
+
+
+def _papi_routable(path: str) -> bool:
+    p = str(path).split("?", 1)[0]
+    return bool(GARMIN_PERSONAL_API_KEY) and any(rx.fullmatch(p) for rx in _PAPI_ROUTES)
+
+
+def _jwt_exp(token: str) -> float:
+    import base64
+    try:
+        part = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+    except Exception:  # noqa: BLE001
+        return time.time() + 23 * 3600
+
+
+def _papi_bearer(force: bool = False) -> str:
+    """Token vigente de la API oficial; pide uno nuevo con la clave si no hay o vence en
+    menos de 1 h. Vive en memoria: tras un reinicio se pide otro (una llamada)."""
+    with _papi_lock:
+        if not force and _papi_token["value"] and _papi_token["exp"] - time.time() > _PAPI_REFRESH_S:
+            return _papi_token["value"]
+        req = urllib.request.Request(
+            _PAPI_BASE + _PAPI_TOKEN_PATH, method="POST", data=b"",
+            headers={"Accept": "*/*", "Authorization": f"ApiKey {GARMIN_PERSONAL_API_KEY}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            tok = r.read().decode().strip()
+        if not tok or "." not in tok:
+            raise RuntimeError("La API oficial de Garmin no devolvió un token válido.")
+        _papi_token.update(value=tok, exp=_jwt_exp(tok),
+                           at=datetime.now(timezone.utc).isoformat(timespec="minutes"))
+        return tok
+
+
+def _papi_get(path: str, params: Any = None, raw: bool = False) -> Any:
+    """GET a la API oficial. Ante un 401 renueva el token y reintenta una vez."""
+    url = _PAPI_BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params, doseq=True)
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, headers={
+            "Authorization": f"Bearer {_papi_bearer(force=attempt == 1)}",
+            "Accept": "*/*" if raw else "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            raise
+        if raw:
+            return body
+        return json.loads(body) if body else None
+    return None
+
+
+class _RoutedClient:
+    """Envuelve el cliente HTTP de garminconnect: las lecturas permitidas van a la API
+    oficial y, si fallan, a la sesión de siempre. inner=None: no hay sesión (el inicio
+    de sesión falló o está en pausa) y solo responden las lecturas oficiales."""
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        if self._inner is None:
+            raise GarminConnectAuthenticationError(
+                "Sin sesión de Garmin y esta consulta no la cubre la API oficial.")
+        return getattr(self._inner, name)
+
+    def _official(self, path: str, params: Any, raw: bool) -> tuple[bool, Any]:
+        if not _papi_routable(path):
+            return False, None
+        try:
+            out = _papi_get(path, params, raw)
+            _papi_stats["official"] += 1
+            return True, out
+        except Exception as e:  # noqa: BLE001
+            _papi_stats["fallback"] += 1
+            _papi_stats["last_error"] = _scrub(e)[:160]
+            logging.getLogger("garmin_mcp").warning("API oficial falló (%s); uso la sesión.",
+                                                    _papi_stats["last_error"])
+            return False, None
+
+    def connectapi(self, path: str, **kw: Any) -> Any:
+        ok, out = self._official(path, kw.get("params"), raw=False)
+        return out if ok else self.__getattr__("connectapi")(path, **kw)
+
+    def download(self, path: str, **kw: Any) -> Any:
+        ok, out = self._official(path, kw.get("params"), raw=True)
+        return out if ok else self.__getattr__("download")(path, **kw)
+
+    def request(self, method: str, domain: str, path: str, **kw: Any) -> Any:
+        if str(method).upper() == "GET":
+            ok, out = self._official(path, kw.get("params"), raw=False)
+            if ok:
+                return _JsonResponse(out)
+        return self.__getattr__("request")(method, domain, path, **kw)
+
+
+class _JsonResponse:
+    """Respuesta mínima para quien llama client.request(...).json()."""
+
+    def __init__(self, data: Any):
+        self._data = data
+        self.status_code = 200
+        self.content = b"" if data is None else json.dumps(data).encode()
+
+    def json(self) -> Any:
+        return self._data
+
+
+def _route(g: Garmin) -> Garmin:
+    if GARMIN_PERSONAL_API_KEY and not isinstance(getattr(g, "client", None), _RoutedClient):
+        g.client = _RoutedClient(g.client)
+    return g
+
+
+def _official_only() -> Garmin:
+    g = Garmin(is_cn=GARMIN_IS_CN)
+    g.client = _RoutedClient(None)
+    return g
+
+
 def _get_client() -> Garmin:
     global _client
     with _lock:
         if _client is None:
-            _client = _login()
+            try:
+                _client = _route(_login())
+            except (GarminConnectAuthenticationError, GarminConnectConnectionError):
+                # Sin sesión, las lecturas que cubre la API oficial siguen funcionando.
+                # No se guarda: el inicio de sesión se reintenta al acabar la pausa.
+                if GARMIN_PERSONAL_API_KEY:
+                    return _official_only()
+                raise
         return _client
 
 
@@ -409,7 +575,7 @@ def _call(method: str, *args, **kwargs) -> Any:
             # Solo el primer hilo que ve el fallo vuelve a iniciar sesión; los demás
             # reutilizan el cliente nuevo (evita ráfagas de login que bloquean la cuenta).
             if _client is stale or _client is None:
-                _client = _login(force_credentials=True)
+                _client = _route(_login(force_credentials=True))
             fresh = _client
         return _resolve(fresh, method)(*args, **kwargs)
 
@@ -1086,15 +1252,31 @@ def _session_weather(full: Any, typed: list, garmin_weather: Any) -> dict:
                  "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 def garmin_account_info() -> dict:
-    """Verifica que la autenticación con Garmin funciona y devuelve el nombre de la cuenta.
+    """Verifica que la autenticación con Garmin funciona y devuelve el nombre de la cuenta,
+    y si la API personal oficial está activa (token, lecturas servidas por ella y respaldos).
 
     Returns:
-        dict: {"full_name": str} o {"error": str, "detail": str}.
+        dict: {"full_name": str, "official_api": {...}} o {"error": str, "detail": str}.
     """
+    api = {"configured": bool(GARMIN_PERSONAL_API_KEY)}
+    if GARMIN_PERSONAL_API_KEY:
+        try:
+            _papi_bearer()
+            api.update(token_ok=True, token_obtained_utc=_papi_token["at"],
+                       token_expires_utc=datetime.fromtimestamp(
+                           _papi_token["exp"], timezone.utc).isoformat(timespec="minutes"))
+        except Exception as e:  # noqa: BLE001
+            api.update(token_ok=False, error=_scrub(e)[:160])
+        api.update(reads_official=_papi_stats["official"],
+                   reads_fallback=_papi_stats["fallback"],
+                   last_fallback_error=_papi_stats["last_error"])
+    else:
+        api["note"] = ("Sin GARMIN_PERSONAL_API_KEY: todas las lecturas usan la sesión de "
+                       "Garmin Connect.")
     try:
-        return {"full_name": _call("get_full_name")}
+        return {"full_name": _call("get_full_name"), "official_api": api}
     except Exception as e:  # noqa: BLE001
-        return _err(e)
+        return {**_err(e), "official_api": api}
 
 
 # --------------------------------------------------------------------------- #
@@ -4927,8 +5109,7 @@ def garmin_get_calendar(start_date: Optional[str] = None, end_date: Optional[str
                        "openWorldHint": True})
 def garmin_schedule_workout(workout_id: str, date: str) -> dict:
     """Agenda en el calendario (y en el reloj) un entrenamiento que YA existe, sin
-    recrearlo. Para MOVER una sesión: garmin_unschedule_workout de la cita vieja +
-    esta herramienta con la fecha nueva. Obtén workout_id con garmin_get_calendar o
+    recrearlo. Para MOVER una sesión ya agendada usa garmin_reschedule_workout. Obtén workout_id con garmin_get_calendar o
     garmin_inspect_workout_schema.
 
     Args:
@@ -4963,6 +5144,401 @@ def garmin_unschedule_workout(scheduled_id: str) -> dict:
     try:
         _call("unschedule_workout", scheduled_id)
         return {"ok": True, "scheduled_id": str(scheduled_id)}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool(name="garmin_reschedule_workout",
+          annotations={"title": "Mover entrenamiento de fecha", "readOnlyHint": False,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+async def garmin_reschedule_workout(scheduled_id: str, new_date: str, ctx: Context,
+                                    apply: bool = False) -> Any:
+    """Mueve una sesión agendada a otra fecha en un solo paso (la misma plantilla, sin
+    duplicados). scheduled_id sale de garmin_get_calendar. apply=false (por defecto) solo
+    muestra el cambio; con el sí del usuario, llama de nuevo con apply=true: escribe y
+    vuelve a leer la cita para comprobarlo.
+    """
+    try:
+        new_date = _d(new_date)
+        cur = await anyio.to_thread.run_sync(_call, "get_scheduled_workout_by_id", scheduled_id)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    if not isinstance(cur, dict) or not cur:
+        return {"error": f"No encontré la cita {scheduled_id} en tu calendario."}
+    w = cur.get("workout") or {}
+    preview = {"scheduled_id": str(scheduled_id), "workout": w.get("workoutName"),
+               "from": cur.get("calendarDate"), "to": new_date}
+    if cur.get("calendarDate") == new_date:
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": "La sesión ya está en esa fecha."}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+
+    def do() -> dict:
+        _call("reschedule_workout", scheduled_id, new_date)
+        back = _call("get_scheduled_workout_by_id", scheduled_id) or {}
+        ok = back.get("calendarDate") == new_date
+        return {**preview, "applied": ok, "mensaje": "Sesión movida y comprobada." if ok else
+                "Garmin respondió pero la cita sigue en la fecha anterior."}
+
+    return await _confirmed_change(
+        ctx, f"¿Mover '{preview['workout']}' del {preview['from']} al {new_date}?",
+        f"resched:{scheduled_id}:{new_date}", do)
+
+
+# ---- Editar actividades -------------------------------------------------------- #
+# Campos que la web de Garmin Connect deja editar. Nombre y descripción con la librería;
+# tipo de evento (carrera, entrenamiento...) en eventTypeDTO; esfuerzo percibido y "cómo
+# te sentiste" en summaryDTO, enviando solo esos campos (un summaryDTO completo trae las
+# coordenadas de inicio y Garmin lo rechaza con 400). Adaptado de Taxuspt/garmin_mcp (MIT).
+_FEEL = {"muy mal": 0, "mal": 25, "normal": 50, "bien": 75, "muy bien": 100}
+_FEEL_NAME = {v: k for k, v in _FEEL.items()}
+
+
+def _activity_edit_view(a: dict) -> dict:
+    s = a.get("summaryDTO") or {}
+    rpe = s.get("directWorkoutRpe")
+    return {"name": a.get("activityName"), "description": a.get("description"),
+            "event_type": (a.get("eventTypeDTO") or {}).get("typeKey"),
+            "rpe": rpe / 10 if isinstance(rpe, (int, float)) else None,
+            "feel": _FEEL_NAME.get(s.get("directWorkoutFeel"))}
+
+
+@mcp.tool(name="garmin_update_activity",
+          annotations={"title": "Editar actividad", "readOnlyHint": False,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+async def garmin_update_activity(activity_id: str, ctx: Context,
+                                 name: Optional[str] = None,
+                                 description: Optional[str] = None,
+                                 event_type: Optional[str] = None,
+                                 rpe: Optional[float] = None,
+                                 feel: Optional[str] = None,
+                                 apply: bool = False) -> Any:
+    """Edita una actividad: nombre, descripción, tipo de evento (race = carrera,
+    training = entrenamiento, recreation...), esfuerzo percibido (rpe 1-10, 0 lo borra) y
+    cómo te sentiste (feel: muy mal, mal, normal, bien, muy bien). Solo cambia lo que
+    pases. apply=false (por defecto) muestra antes y después; con el sí del usuario, llama
+    de nuevo con apply=true: escribe y vuelve a leer la actividad para comprobarlo.
+    """
+    try:
+        aid = str(int(str(activity_id).strip()))
+        cur = await anyio.to_thread.run_sync(_call, "get_activity", aid)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    if not isinstance(cur, dict) or not cur:
+        return {"error": f"No encontré la actividad {activity_id}."}
+    before = _activity_edit_view(cur)
+    want: dict[str, Any] = {}
+    if name is not None:
+        if not name.strip() or len(name) > 128:
+            return {"error": "El nombre debe tener entre 1 y 128 caracteres."}
+        want["name"] = name.strip()
+    if description is not None:
+        if len(description) > 2000:
+            return {"error": "La descripción admite hasta 2000 caracteres."}
+        want["description"] = description
+    ev = None
+    if event_type is not None:
+        try:
+            types = await anyio.to_thread.run_sync(_call, "get_activity_event_types") or []
+        except Exception as e:  # noqa: BLE001
+            return _err(e)
+        ev = next((t for t in types if str(t.get("typeKey", "")).lower()
+                   == event_type.strip().lower()), None)
+        if ev is None:
+            return {"error": f"Tipo de evento no válido: {event_type!r}.",
+                    "valid": [t.get("typeKey") for t in types if t.get("typeKey")]}
+        want["event_type"] = ev["typeKey"]
+    if rpe is not None:
+        if not 0 <= float(rpe) <= 10:
+            return {"error": "El esfuerzo percibido va de 1 a 10 (0 lo borra)."}
+        want["rpe"] = float(rpe) or None
+    if feel is not None:
+        f = feel.strip().lower()
+        if f not in _FEEL:
+            return {"error": f"feel no válido: {feel!r}.", "valid": list(_FEEL)}
+        want["feel"] = f
+    if not want:
+        return {"error": "No pasaste ningún campo para cambiar."}
+    after = {**before, **want}
+    changes = {k: {"from": before.get(k), "to": v} for k, v in want.items() if before.get(k) != v}
+    preview = {"activity_id": aid, "changes": changes}
+    if not changes:
+        return {**preview, "applied": False, "up_to_date": True,
+                "mensaje": "La actividad ya tiene esos valores."}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+
+    def do() -> dict:
+        url = f"/activity-service/activity/{aid}"
+        if "name" in changes:
+            _call("set_activity_name", aid, want["name"])
+        if "description" in changes:
+            _call("set_activity_description", aid, want["description"])
+        if "event_type" in changes:
+            _call("client.put", "connectapi", url, api=True, json={
+                "activityId": int(aid), "eventTypeDTO": {
+                    "typeId": ev["typeId"], "typeKey": ev["typeKey"],
+                    "sortOrder": ev.get("sortOrder")}})
+        summary = {}
+        if "rpe" in changes:
+            summary["directWorkoutRpe"] = int(round(want["rpe"] * 10)) if want["rpe"] else None
+        if "feel" in changes:
+            summary["directWorkoutFeel"] = _FEEL[want["feel"]]
+        if summary:
+            _call("client.put", "connectapi", url, api=True,
+                  json={"activityId": int(aid), "summaryDTO": summary})
+        back = _activity_edit_view(_call("get_activity", aid) or {})
+        missed = [k for k in changes if back.get(k) != after.get(k)]
+        return {**preview, "applied": not missed, "read_back": back,
+                "mensaje": "Actividad actualizada y comprobada." if not missed else
+                "Garmin respondió pero estos campos no cambiaron: " + ", ".join(missed)}
+
+    return await _confirmed_change(
+        ctx, f"¿Editar la actividad {aid} ({', '.join(changes)})?",
+        f"act:{aid}:{json.dumps(want, sort_keys=True)}", do)
+
+
+# ---- Rutas (courses) ------------------------------------------------------------ #
+# Una ruta guardada en Garmin Connect se envía al reloj desde la app y se sigue con
+# navegación. Se crea desde una actividad pasada (la misma ruta otra vez) o desde un GPX.
+# El GPX lo interpreta Garmin (/course-service/course/import, no guarda) y la ruta se
+# guarda privada. Constructor de la ruta adaptado de Taxuspt/garmin_mcp (MIT).
+_COURSE_TYPES = {"running": 1, "trail_running": 6, "cycling": 2, "hiking": 3, "walking": 9}
+_EARTH_R = 6371008.8
+
+
+def _hav(p1: dict, p2: dict) -> float:
+    la1, lo1, la2, lo2 = map(math.radians, (p1["latitude"], p1["longitude"],
+                                            p2["latitude"], p2["longitude"]))
+    a = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 2 * _EARTH_R * math.asin(math.sqrt(a))
+
+
+def _bearing(p1: dict, p2: dict) -> float:
+    la1, la2 = math.radians(p1["latitude"]), math.radians(p2["latitude"])
+    dlo = math.radians(p2["longitude"] - p1["longitude"])
+    x = math.sin(dlo) * math.cos(la2)
+    y = math.cos(la1) * math.sin(la2) - math.sin(la1) * math.cos(la2) * math.cos(dlo)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+
+def _course_from_points(pts: list, name: str, type_id: int,
+                        description: Optional[str]) -> dict:
+    if len(pts) < 2:
+        raise ValueError("La ruta necesita al menos 2 puntos.")
+    for p in pts:
+        if p.get("elevation") is None:
+            p["elevation"] = 0.0
+    dist = sum(_hav(pts[i - 1], pts[i]) for i in range(1, len(pts)))
+    gain = sum(max(0.0, pts[i]["elevation"] - pts[i - 1]["elevation"]) for i in range(1, len(pts)))
+    loss = sum(max(0.0, pts[i - 1]["elevation"] - pts[i]["elevation"]) for i in range(1, len(pts)))
+    lats = [p["latitude"] for p in pts]
+    lons = [p["longitude"] for p in pts]
+    return {
+        "courseName": name, "description": description, "openStreetMap": False,
+        "matchedToSegments": False, "rulePK": 2, "sourceTypeId": 3,
+        "distanceMeter": dist, "elevationGainMeter": gain, "elevationLossMeter": loss,
+        "startPoint": {"latitude": pts[0]["latitude"], "longitude": pts[0]["longitude"],
+                       "elevation": pts[0]["elevation"], "distance": None, "timestamp": None},
+        "coursePoints": [], "hasShareableEvent": False, "hasTurnDetectionDisabled": False,
+        "activityTypePk": type_id, "includeLaps": False, "startBearing": _bearing(pts[0], pts[-1]),
+        "boundingBox": {
+            "center": {"latitude": (min(lats) + max(lats)) / 2,
+                       "longitude": (min(lons) + max(lons)) / 2},
+            "lowerLeft": {"latitude": min(lats), "longitude": min(lons)},
+            "upperRight": {"latitude": max(lats), "longitude": max(lons)},
+            "lowerLeftLatIsSet": True, "lowerLeftLongIsSet": True,
+            "upperRightLatIsSet": True, "upperRightLongIsSet": True},
+        "geoPoints": pts,
+    }
+
+
+def _course_view(c: dict) -> dict:
+    def r(v, k=1):
+        return round(v / k, 2) if isinstance(v, (int, float)) else None
+    return {"course_id": c.get("courseId"), "name": c.get("courseName"),
+            "distance_km": r(c.get("distanceMeter"), 1000),
+            "elevation_gain_m": r(c.get("elevationGainMeter")),
+            "activity_type_id": c.get("activityTypePk"),
+            "points": len(c.get("geoPoints") or []) or None}
+
+
+@mcp.tool(name="garmin_list_courses",
+          annotations={"title": "Listar rutas", "readOnlyHint": True,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+def garmin_list_courses() -> dict:
+    """Rutas (courses) guardadas en Garmin Connect: id, nombre, distancia y desnivel. Solo
+    lectura."""
+    try:
+        data = _call("get_courses") or []
+        items = data.get("coursesForUser", data) if isinstance(data, dict) else data
+        return {"count": len(items), "courses": [_course_view(c) for c in items
+                                                 if isinstance(c, dict)]}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool(name="garmin_create_course",
+          annotations={"title": "Crear ruta", "readOnlyHint": False,
+                       "destructiveHint": False, "idempotentHint": False,
+                       "openWorldHint": True})
+async def garmin_create_course(name: str, ctx: Context, activity_id: Optional[str] = None,
+                               gpx: Optional[str] = None, activity_type: str = "running",
+                               description: Optional[str] = None,
+                               apply: bool = False) -> Any:
+    """Crea una ruta privada en Garmin Connect para seguirla con el reloj: desde una
+    actividad pasada (activity_id: la misma ruta otra vez) o desde el texto de un GPX
+    (gpx). activity_type: running, trail_running, cycling, hiking o walking. apply=false
+    (por defecto) muestra distancia, desnivel y puntos sin guardar; con el sí del usuario,
+    llama de nuevo con apply=true. Para llevarla al reloj se envía desde la app de Garmin
+    Connect.
+    """
+    name = (name or "").strip()
+    if not name or len(name) > 128:
+        return {"error": "El nombre de la ruta debe tener entre 1 y 128 caracteres."}
+    if description and len(description) > 512:
+        return {"error": "La descripción de una ruta admite hasta 512 caracteres."}
+    if bool(activity_id) == bool(gpx):
+        return {"error": "Pasa activity_id (ruta de una actividad) o gpx (texto GPX), uno solo."}
+    type_id = _COURSE_TYPES.get(activity_type.strip().lower())
+    if type_id is None:
+        return {"error": f"activity_type no válido: {activity_type!r}.",
+                "valid": list(_COURSE_TYPES)}
+
+    def build() -> dict:
+        if activity_id:
+            course = _call("convert_activity_to_course", str(int(str(activity_id).strip())))
+            if not isinstance(course, dict) or not course.get("geoPoints"):
+                raise ValueError("Esa actividad no tiene recorrido GPS para hacer una ruta.")
+            course.update(courseName=name, description=description, rulePK=2,
+                          activityTypePk=type_id)
+            return course
+        if len(gpx) > 5_000_000 or "<gpx" not in gpx[:2000].lower():
+            raise ValueError("El texto no parece un GPX (o pasa de 5 MB).")
+        parsed = _call("client.post", "connectapi", "/course-service/course/import",
+                       files={"file": ("ruta.gpx", gpx.encode(), "application/gpx+xml")},
+                       api=True, timeout=60)
+        pts = (parsed or {}).get("geoPoints") or []
+        return _course_from_points(pts, name, type_id, description)
+
+    try:
+        course = await anyio.to_thread.run_sync(build)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    preview = {"proposed": {**_course_view(course), "course_id": None,
+                            "source": f"actividad {activity_id}" if activity_id else "GPX",
+                            "private": True}}
+    if not apply:
+        return {**preview, "applied": False, "mensaje": _APPLY_NOTE}
+
+    def do() -> dict:
+        saved = _call("create_course", course) or {}
+        cid = saved.get("courseId")
+        back = _course_view(_call("get_course", cid)) if cid else {}
+        ok = bool(cid) and back.get("name") == name
+        return {**preview, "applied": ok, "course": back or _course_view(saved),
+                "mensaje": ("Ruta guardada. Envíala al reloj desde la app de Garmin Connect "
+                            "y síguela con navegación.") if ok else
+                "Garmin respondió pero no pude comprobar la ruta guardada."}
+
+    return await _confirmed_change(
+        ctx, f"¿Guardar la ruta '{name}' ({preview['proposed']['distance_km']} km) en Garmin?",
+        f"course:{name}:{activity_id or len(gpx)}", do)
+
+
+# ---- Sueño → rendimiento ------------------------------------------------------- #
+# ¿Rindo mejor después de dormir bien? Compara los rodajes tras tu mejor tercio de noches
+# con los del peor tercio A LA MISMA FC: el ritmo de cada carrera se ajusta a la FC con
+# una regresión sobre todas tus carreras (velocidad ~ FC) y se comparan los residuos.
+# Idea de colincooperio/garmin-mcp (analyze_recovery_impact, MIT); código propio.
+SLEEP_PERF_METRICS = {"sleep_score": "score", "hrv": "avg_overnight_hrv",
+                      "sleep_hours": "total_h"}
+
+
+def _sleep_perf(runs: list, nights: dict, metric_key: str) -> dict:
+    """runs: [{date, speed_mpm, avg_hr}]; nights: {date: valor}. Puro (para pruebas)."""
+    pts = [(r, nights[r["date"]]) for r in runs if nights.get(r["date"]) is not None]
+    if len(pts) < 12:
+        return {"enough_data": False, "runs_with_night": len(pts),
+                "note": "Hacen falta al menos 12 carreras con dato de la noche anterior."}
+    hr = [r["avg_hr"] for r, _ in pts]
+    sp = [r["speed_mpm"] for r, _ in pts]
+    mh, ms = sum(hr) / len(hr), sum(sp) / len(sp)
+    var = sum((h - mh) ** 2 for h in hr)
+    slope = sum((h - mh) * (s - ms) for h, s in zip(hr, sp)) / var if var else 0.0
+    resid = [(s - (ms + slope * (h - mh)), v) for (h, s, v) in
+             zip(hr, sp, [v for _, v in pts])]
+    resid.sort(key=lambda x: x[1])
+    k = len(resid) // 3
+    worst, best = resid[:k], resid[-k:]
+    mw = sum(x for x, _ in worst) / k
+    mb = sum(x for x, _ in best) / k
+    diff = mb - mw                                   # m/min a igual FC
+
+    def pace(mpm: float) -> float:
+        return 1000.0 / mpm * 60 if mpm > 0 else float("nan")
+    ref = ms
+    sec_km = pace(ref - diff / 2) - pace(ref + diff / 2)
+    # Dispersión de los residuos: si la diferencia no supera ~1 error típico, es ruido.
+    sd = math.sqrt(sum(x * x for x, _ in resid) / max(1, len(resid) - 2))
+    se = sd * math.sqrt(2 / k)
+    return {
+        "enough_data": True, "runs_with_night": len(pts), "per_group": k,
+        "metric": metric_key,
+        "worst_third_up_to": round(worst[-1][1], 1), "best_third_from": round(best[0][1], 1),
+        "speed_diff_pct_same_hr": round(100 * diff / ms, 1),
+        "pace_diff_s_per_km_same_hr": round(sec_km, 1),
+        "signal": "clara" if abs(diff) > 2 * se else ("posible" if abs(diff) > se else
+                                                      "no distinguible del ruido"),
+        "hr_speed_slope_mpm_per_bpm": round(slope, 2),
+    }
+
+
+@mcp.tool(name="garmin_sleep_performance",
+          annotations={"title": "Sueño y rendimiento", "readOnlyHint": True,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+def garmin_sleep_performance(days: int = 120, metric: str = "sleep_score") -> dict:
+    """¿Rindes mejor después de dormir bien? Compara tus carreras tras el mejor tercio de
+    noches con las del peor tercio, a la misma FC (ritmo ajustado por FC). metric:
+    sleep_score (por defecto), hrv (VFC nocturna) o sleep_hours. days: 60 a 365.
+
+    Cuenta carreras de 20 min o más con FC media; la noche es la que termina el día de la
+    carrera. Positivo = más rápido a igual FC tras las mejores noches. El terreno, el
+    calor y el tipo de sesión también mueven el ritmo: es una asociación, no una causa.
+    Solo lectura.
+    """
+    try:
+        if metric not in SLEEP_PERF_METRICS:
+            return {"error": f"metric no válido: {metric!r}.", "valid": list(SLEEP_PERF_METRICS)}
+        days = max(60, min(int(days), 365))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=days)
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(), "running") or []
+        runs = []
+        for a in acts:
+            s = _slim_activity_raw(a)
+            dist, dur, hr = a.get("distance"), a.get("duration"), s.get("avg_hr")
+            if not (dist and dur and hr) or dur < 20 * 60 or dist < 3000:
+                continue
+            runs.append({"date": str(s.get("start_local") or "")[:10],
+                         "speed_mpm": dist / (dur / 60), "avg_hr": float(hr)})
+        trend = garmin_get_trend("sleep", start.isoformat(), end.isoformat(), "daily")
+        if "error" in trend:
+            return trend
+        key = SLEEP_PERF_METRICS[metric]
+        nights = {d["date"]: d.get(key) for d in trend.get("days", [])
+                  if isinstance(d.get(key), (int, float))}
+        out = _sleep_perf(runs, nights, metric)
+        return {"period": {"start": start.isoformat(), "end": end.isoformat()},
+                "runs_counted": len(runs), **out,
+                "note": ("Asociación, no causa: el terreno, el calor, el tipo de sesión y la "
+                         "fatiga también cambian el ritmo a igual FC. Indicador de "
+                         "entrenamiento, no un dispositivo médico.")}
     except Exception as e:  # noqa: BLE001
         return _err(e)
 

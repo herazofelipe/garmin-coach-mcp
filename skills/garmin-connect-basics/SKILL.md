@@ -60,9 +60,11 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   only if the user asks (`garmin_set_hr_zones`).
 - Workout names: 30 characters or fewer. Strength: find exact names with
   `garmin_search_exercises`; unilateral exercises need one step per side.
-- To move a session: `garmin_unschedule_workout` + `garmin_schedule_workout`, do not recreate
-  it. To fix one: confirm with the user, delete the old one, create the new one.
+- To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
+  do not recreate it. To fix one: confirm with the user, delete the old one, create the new one.
 - **Always confirm with the user before deleting anything.** Never delete activities.
+- `garmin_update_activity` (name, description, race, perceived effort, feel) and
+  `garmin_create_course` also preview first and apply only after the user's yes.
 - Settings tools (`garmin_set_hr_zones`, `garmin_set_primary_device`,
   `garmin_set_sleep_schedule`): call without `apply` first, show the change, and apply only
   after the user's yes. If last night's data is missing, `garmin_device_status` says which

@@ -20,6 +20,59 @@
   ],
   "type": "object"
  },
+ "garmin_create_course": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "activity_type": {
+    "default": "running",
+    "type": "string"
+   },
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "description": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "gpx": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "name": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "name"
+  ],
+  "type": "object"
+ },
  "garmin_create_running_workout": {
   "additionalProperties": false,
   "properties": {
@@ -903,6 +956,11 @@
   },
   "type": "object"
  },
+ "garmin_list_courses": {
+  "additionalProperties": false,
+  "properties": {},
+  "type": "object"
+ },
  "garmin_morning_check": {
   "additionalProperties": false,
   "properties": {
@@ -919,6 +977,26 @@
     "description": "Fecha ISO 'YYYY-MM-DD'. Por defecto hoy."
    }
   },
+  "type": "object"
+ },
+ "garmin_reschedule_workout": {
+  "additionalProperties": false,
+  "properties": {
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "new_date": {
+    "type": "string"
+   },
+   "scheduled_id": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "scheduled_id",
+   "new_date"
+  ],
   "type": "object"
  },
  "garmin_schedule_workout": {
@@ -1105,6 +1183,20 @@
   ],
   "type": "object"
  },
+ "garmin_sleep_performance": {
+  "additionalProperties": false,
+  "properties": {
+   "days": {
+    "default": 120,
+    "type": "integer"
+   },
+   "metric": {
+    "default": "sleep_score",
+    "type": "string"
+   }
+  },
+  "type": "object"
+ },
  "garmin_threshold_trend": {
   "additionalProperties": false,
   "properties": {
@@ -1126,6 +1218,77 @@
   },
   "required": [
    "scheduled_id"
+  ],
+  "type": "object"
+ },
+ "garmin_update_activity": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "type": "string"
+   },
+   "apply": {
+    "default": false,
+    "type": "boolean"
+   },
+   "description": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "event_type": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "feel": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "name": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "rpe": {
+    "anyOf": [
+     {
+      "type": "number"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   }
+  },
+  "required": [
+   "activity_id"
   ],
   "type": "object"
  },
