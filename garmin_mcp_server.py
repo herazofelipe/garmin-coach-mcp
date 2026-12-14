@@ -193,6 +193,11 @@ mcp = FastMCP(
         "intensidad más que el volumen suave, y si las sensaciones del corredor contradicen "
         "los datos, mandan las sensaciones. Pregunta por las sensaciones solo antes de "
         "sesiones de calidad.\n\n"
+        "ESFUERZO PERCIBIDO: después de cada sesión mira rpe y feel de la actividad (lista o "
+        "análisis). Si rpe está vacío (el corredor no lo registró en el reloj), pregúntale su "
+        "esfuerzo percibido (1-10) y cómo se sintió, dile que quedará guardado en esa actividad "
+        "de Garmin, y con su respuesta guárdalo con garmin_update_activity(apply=true). Si ya "
+        "lo registró, no preguntes.\n\n"
         "AJUSTES DE LA CUENTA: garmin_device_status muestra los dispositivos, cuál es el "
         "principal y su última sincronización. Por defecto Garmin ajusta las zonas de FC solo: "
         "no propongas cambiarlas salvo que el usuario lo pida o garmin_threshold_trend muestre "
@@ -751,6 +756,11 @@ def _slim_activity_raw(a: dict) -> dict:
         "vertical_ratio_pct": g("avgVerticalRatio", "verticalRatio"),
         "stride_length_cm": g("avgStrideLength", "strideLength"),
         "gct_balance": _gct_balance(g(*_GCT_BAL_KEYS)),
+        # Esfuerzo percibido (1-10) y "cómo te sentiste", como los registra el reloj al final
+        # de la actividad o garmin_update_activity. None = no registrado: el coach lo pregunta.
+        "rpe": g("directWorkoutRpe") / 10 if isinstance(g("directWorkoutRpe"), (int, float))
+        else None,
+        "feel": _FEEL_NAME.get(g("directWorkoutFeel")),
     }
 
 

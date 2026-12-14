@@ -165,3 +165,12 @@ def test_sleep_perf_needs_enough_runs(m):
     runs, nights = _runs_and_nights(effect_mpm=0)
     r = m._sleep_perf(runs[:8], nights, "sleep_score")
     assert r["enough_data"] is False
+
+
+def test_activity_summary_shows_logged_effort_or_none(m):
+    a = {"activityId": 1, "distance": 5000, "duration": 1500,
+         "summaryDTO": {"directWorkoutRpe": 70, "directWorkoutFeel": 75}}
+    s = m._slim_activity(a)
+    assert s["rpe"] == 7.0 and s["feel"] == "bien"
+    s = m._slim_activity({"activityId": 2, "distance": 5000, "duration": 1500})
+    assert s["rpe"] is None and s["feel"] is None
