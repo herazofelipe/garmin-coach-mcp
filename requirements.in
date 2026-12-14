@@ -7,4 +7,4 @@ fastmcp>=4.2.5,<4.3
 fastmcp-tasks>=4.2.5,<4.3
 garminconnect>=0.3.21,<0.4
 # Pillow: draws the maps (tiles, routes, coloured routes and posters) as PNG.
-pillow>=11,<13
+pillow>=13,<14

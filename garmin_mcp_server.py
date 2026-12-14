@@ -7031,7 +7031,7 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
                     col = _lerp_rgb(_PACE_RGB, (sp - lo_s) / max(hi_s - lo_s, 1e-6))
                 dr.line([fr.xy(a["lat"], a["lon"]), fr.xy(b["lat"], b["lon"])],
                         fill=col, width=7 * S, joint="curve")
-            img = img.resize((W, W), PILImage.LANCZOS)
+            img = img.resize((W, W), PILImage.Resampling.LANCZOS)
             dr = ImageDraw.Draw(img)
             if mode == "hr_zone":
                 x = 24
