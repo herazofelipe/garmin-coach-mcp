@@ -70,10 +70,12 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   tempo or easy, long runs, weekly easy/moderate/hard split, back-to-back hard days). The label
   follows Garmin's data, not the plan.
 - Effective VO2max: `garmin_effective_vo2max` (per run from pace and HR, 30-day value, race
-  predictions). Read the trend; heat and altitude lower it.
+  predictions corrected by the marathon shape as in Runalyze; `time_without_shape` is the
+  ceiling with full volume). Read the trend; heat and altitude lower it.
 - Maps: `garmin_map_tiles` (tiles, max square, max cluster), `garmin_route_map` (one run
   coloured by HR zone or pace, or all runs overlaid), `garmin_poster` (a year of run shapes).
-  No base map or coordinates; first and last 300 m of each route are cut. Never repeat
+  One run's route and the tiles image sit on the OpenStreetMap street map; no coordinates;
+  first and last 300 m of each route are cut. Never repeat
   coordinates or addresses. While `counts_complete` is false, call `garmin_map_tiles` again:
   the new-tile counts are provisional until every run has been read.
 - Form and fatigue: `garmin_fitness_monitor`. Volume: `garmin_running_volume` (rolling km and
