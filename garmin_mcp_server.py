@@ -6659,9 +6659,11 @@ def garmin_running_volume(years: int = 3) -> dict:
 # --------------------------------------------------------------------------- #
 # Herramientas — mapas: cuadrículas, rutas, recorridos coloreados y pósters (LECTURA)
 # --------------------------------------------------------------------------- #
-# Las rutas salen de la serie GPS de cada actividad (get_activity_details). Privacidad: las
-# imágenes no llevan mapa de fondo ni coordenadas, y a cada ruta se le quitan los primeros y
-# los últimos privacy_m metros (300 por defecto) para no marcar dónde empiezas y terminas. Las
+# Las rutas salen de la serie GPS de cada actividad (get_activity_details). Privacidad: a cada
+# ruta se le quitan los primeros y los últimos privacy_m metros (300 por defecto) para no
+# marcar dónde empiezas y terminas. El recorrido de una carrera y las cuadrículas llevan mapa
+# de fondo (cuadros de CARTO con datos de OpenStreetMap; MAP_BASEMAP=0 lo apaga); el mapa de
+# calor y el póster no. Las
 # respuestas en texto nunca llevan coordenadas ni números de cuadrícula, solo conteos. Las
 # imágenes solo viajan dentro del conector (ruta secreta): no hay otra dirección pública.
 # Cuadrículas (como VeloViewer / Statshunters): cuadros del mapa a zoom 14 (unos 2,4 km de lado
@@ -6830,6 +6832,106 @@ class _Frame:
         return self.ox + (x - self.x0) * self.scale, self.oy + (y - self.y0) * self.scale
 
 
+# Mapa de fondo: cuadros raster de CARTO (estilo oscuro, datos de OpenStreetMap) detrás de la
+# ruta o de las cuadrículas, con su atribución en la imagen. Este servidor los pide (solo la
+# zona del dibujo, sin nada de tu cuenta) y los guarda en memoria; si no llegan, la imagen sale
+# sin fondo, como antes. MAP_BASEMAP=0 lo apaga; MAP_BASEMAP_URL cambia el proveedor.
+MAP_BASEMAP_URL = os.environ.get(
+    "MAP_BASEMAP_URL", "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png")
+MAP_BASEMAP_ATTR = os.environ.get("MAP_BASEMAP_ATTR", "(c) OpenStreetMap (c) CARTO")
+MAP_BASEMAP_TILE_PX = 640       # tamaño de cada cuadro en la imagen: rótulos legibles en el móvil
+MAP_BASEMAP_MAX_TILES = 36
+_basemap_cache: dict[tuple[int, int, int], bytes] = {}
+
+
+def _basemap_on() -> bool:
+    return (os.environ.get("MAP_BASEMAP") or "1").strip().lower() not in ("0", "false", "no")
+
+
+def _fetch_tile(z: int, x: int, y: int) -> bytes:
+    req = urllib.request.Request(MAP_BASEMAP_URL.format(z=z, x=x, y=y),
+                                 headers={"User-Agent": "garmin-mcp/1.0 (personal training maps)"})
+    with urllib.request.urlopen(req, timeout=8) as r:  # noqa: S310 (URL fija del proveedor)
+        data = r.read(2_000_000)
+    if not data.startswith(b"\x89PNG") and not data.startswith(b"\xff\xd8"):
+        raise ValueError("el cuadro del mapa no es una imagen")
+    return data
+
+
+def _tile_bytes(key: tuple[int, int, int]) -> Optional[bytes]:
+    if key in _basemap_cache:
+        return _basemap_cache[key]
+    try:
+        data = _fetch_tile(*key)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(_basemap_cache) > 600:
+        _basemap_cache.pop(next(iter(_basemap_cache)))
+    _basemap_cache[key] = data
+    return data
+
+
+def _basemap(w: int, h: int, scale: float, offx: float, offy: float):
+    """Fondo de w x h px para la proyección px = off + mercator·scale (mercator en [0, 1)).
+    Devuelve una imagen RGB o None si está apagado o no llegó ningún cuadro."""
+    if not _basemap_on() or scale <= 0:
+        return None
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image as PILImage
+    z = max(2, min(18, round(math.log2(scale / MAP_BASEMAP_TILE_PX))))
+    while True:
+        n = 2 ** z
+        tpx = scale / n
+        tx0, tx1 = math.floor(-offx / tpx), math.floor((w - 1 - offx) / tpx)
+        ty0, ty1 = math.floor(-offy / tpx), math.floor((h - 1 - offy) / tpx)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= MAP_BASEMAP_MAX_TILES or z <= 2:
+            break
+        z -= 1
+    keys = [(z, tx % n, ty, tx) for ty in range(max(0, ty0), min(n - 1, ty1) + 1)
+            for tx in range(tx0, tx1 + 1)]
+    if not keys:
+        return None
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        datas = list(pool.map(lambda k: _tile_bytes(k[:3]), keys))
+    canvas = PILImage.new("RGB", (w, h), _MAP_BG)
+    got = 0
+    for (_, _, ty, tx), data in zip(keys, datas):
+        if not data:
+            continue
+        try:
+            tile = PILImage.open(io.BytesIO(data)).convert("RGB")
+        except Exception:  # noqa: BLE001
+            continue
+        x0, y0 = round(offx + tx * tpx), round(offy + ty * tpx)
+        x1, y1 = round(offx + (tx + 1) * tpx), round(offy + (ty + 1) * tpx)
+        canvas.paste(tile.resize((max(1, x1 - x0), max(1, y1 - y0)),
+                                 PILImage.Resampling.LANCZOS), (x0, y0))
+        got += 1
+    return canvas if got else None
+
+
+def _panel(img, box: tuple, alpha: int = 170):
+    """Rectángulo oscuro semitransparente (detrás de leyendas y textos sobre el mapa)."""
+    from PIL import Image as PILImage, ImageDraw
+    over = PILImage.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(over).rounded_rectangle(box, radius=10, fill=(*_MAP_BG, alpha))
+    return PILImage.alpha_composite(img.convert("RGBA"), over)
+
+
+def _attribution(img):
+    """Créditos del mapa de fondo, abajo a la derecha."""
+    from PIL import ImageDraw
+    f = _font(16)
+    dr = ImageDraw.Draw(img)
+    tw = dr.textlength(MAP_BASEMAP_ATTR, font=f)
+    W, H = img.size
+    img = _panel(img, (W - tw - 22, H - 30, W - 6, H - 6), 190)
+    ImageDraw.Draw(img).text((W - tw - 14, H - 27), MAP_BASEMAP_ATTR, fill=(185, 185, 185),
+                             font=f)
+    return img
+
+
 def _png(img) -> bytes:
     import io
     buf = io.BytesIO()
@@ -6895,8 +6997,8 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
     """Contador de cuadrículas, como VeloViewer o Statshunters: cuántos cuadros del mapa (zoom
     14, unos 2,4 km de lado) has pisado corriendo en el periodo (days: 30 a 7300), los nuevos
     de los últimos 30 días y de este año, el cuadrado más grande totalmente visitado y el grupo
-    más grande de cuadros rodeados (max cluster), con una imagen de tu zona habitual (sin
-    mapa de fondo). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
+    más grande de cuadros rodeados (max cluster), con una imagen de tu zona habitual sobre
+    el mapa de calles (CARTO/OpenStreetMap). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
     400): las demás se suman en las siguientes llamadas. include_png=true devuelve el PNG en
     base64 (para el tablero) en vez de la imagen. Solo lectura."""
     try:
@@ -6931,23 +7033,41 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
         cell = max(2, min((W - 60) // nx, (H - top - bottom) // ny))
         ox = (W - nx * cell) // 2 - min(xs) * cell
         oy = top + (H - top - bottom - ny * cell) // 2 - min(ys) * cell
-        img = PILImage.new("RGB", (W, H), _MAP_BG)
-        dr = ImageDraw.Draw(img)
+        # Mapa de fondo con los cuadros encima, semitransparentes, para ver las calles.
+        n14 = 2 ** MAP_ZOOM
+        base = _basemap(W, H, cell * n14, ox, oy)
+        img = (base or PILImage.new("RGB", (W, H), _MAP_BG)).convert("RGBA")
+        over = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(over)
+        fill_a = 120 if base else 255
         for (x, y) in area_tiles:
             col = (232, 143, 60) if (x, y) in cluster else (60, 150, 120)
             dr.rectangle([ox + x * cell + 1, oy + y * cell + 1,
-                          ox + (x + 1) * cell - 1, oy + (y + 1) * cell - 1], fill=col)
+                          ox + (x + 1) * cell - 1, oy + (y + 1) * cell - 1],
+                         fill=(*col, fill_a), outline=(*col, 255) if base else None,
+                         width=1)
         if side and corner and corner in area_tiles:
             cx, cy = corner
             dr.rectangle([ox + (cx - side + 1) * cell, oy + (cy - side + 1) * cell,
                           ox + (cx + 1) * cell, oy + (cy + 1) * cell],
-                         outline=(245, 245, 245), width=3)
+                         outline=(245, 245, 245, 255), width=3)
+        img = PILImage.alpha_composite(img, over)
         f = _font(26)
-        dr.text((24, 20), f"{len(all_t)} cuadros · max square {side}x{side} · "
-                          f"max cluster {len(cluster)}", fill=(235, 235, 235), font=f)
-        dr.text((24, H - 44), "verde: visitado · naranja: max cluster · marco: max square",
-                fill=(150, 150, 150), font=_font(20))
-        info = {"period_days": days, "zoom": MAP_ZOOM, "tiles": len(all_t),
+        title = f"{len(all_t)} cuadros · max square {side}x{side} · max cluster {len(cluster)}"
+        legend = "verde: visitado · naranja: max cluster · marco: max square"
+        if base:
+            tdr = ImageDraw.Draw(img)
+            img = _panel(img, (12, 10, 36 + int(tdr.textlength(title, font=f)), 58))
+            img = _panel(img, (12, H - 52, 36 + int(tdr.textlength(legend, font=_font(20))),
+                               H - 14))
+        dr = ImageDraw.Draw(img)
+        dr.text((24, 20), title, fill=(235, 235, 235), font=f)
+        dr.text((24, H - 44), legend, fill=(200, 200, 200) if base else (150, 150, 150),
+                font=_font(20))
+        if base:
+            img = _attribution(img)
+        img = img.convert("RGB")
+        info = {"period_days": days, "zoom": MAP_ZOOM, "tiles": len(all_t), "basemap": bool(base),
                 "new_last_30_days": len(all_t - before30),
                 "new_this_year": len(all_t - beforeyr),
                 "max_square": side, "max_cluster": len(cluster),
@@ -6955,7 +7075,7 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
                 "runs_pending": pending, "counts_complete": pending == 0,
                 "runs_outside_main_area_in_image": outside,
                 "note": ("Cuadros de zoom 14 (unos 2,4 km de lado), como VeloViewer. La imagen "
-                         "muestra tu zona habitual sin mapa de fondo; los conteos usan todas "
+                         "muestra tu zona habitual; los conteos usan todas "
                          "las carreras leídas. " + (f"Faltan {pending} carreras por leer (se "
                          "suman en la siguiente llamada): hasta entonces los cuadros nuevos "
                          "del mes y del año son provisionales, porque una carrera vieja aún "
@@ -6995,7 +7115,8 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
     """Con activity_id: el recorrido de esa carrera coloreado por zona de FC de Garmin
     (color_by="hr_zone") o por ritmo (color_by="pace", azul lento a rojo rápido). Sin
     activity_id: todas tus rutas del periodo (days: 7 a 3650) superpuestas, más brillantes
-    donde más corres, en tu zona habitual. Sin mapa de fondo; a cada ruta se le quitan los
+    donde más corres, en tu zona habitual (sin mapa de fondo). El recorrido de una carrera
+    va sobre el mapa de calles (CARTO/OpenStreetMap). A cada ruta se le quitan los
     primeros y últimos privacy_m metros (0 a 2000, 300 por defecto). include_png=true
     devuelve el PNG en base64 (para el tablero) en vez de la imagen. Solo lectura."""
     try:
@@ -7020,7 +7141,8 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
             hi_s = speeds[int(len(speeds) * 0.95) - 1] if speeds else 1
             S, W = 2, 1000
             fr = _Frame([(p["lat"], p["lon"]) for p in pts], W * S, W * S, 60 * S)
-            img = PILImage.new("RGB", (W * S, W * S), _MAP_BG)
+            # La ruta va en una capa transparente encima del mapa de fondo (o del fondo liso).
+            img = PILImage.new("RGBA", (W * S, W * S), (0, 0, 0, 0))
             dr = ImageDraw.Draw(img)
             counts = [0] * 5
             # Tramos seguidos del mismo color van en una sola línea con uniones redondeadas y
@@ -7042,23 +7164,40 @@ def garmin_route_map(activity_id: Optional[str] = None, color_by: str = "hr_zone
                 else:
                     runs.append((col, [xy_a, xy_b]))
             lw = 7 * S
+            # Borde oscuro debajo de toda la ruta: se lee sobre calles y rótulos del mapa.
+            for _, line in runs:
+                dr.line(line, fill=(8, 9, 11, 230), width=lw + 4 * S, joint="curve")
+            for x, y in (runs[0][1][0], runs[-1][1][-1]):
+                r = (lw + 4 * S) / 2
+                dr.ellipse([x - r, y - r, x + r, y + r], fill=(8, 9, 11, 230))
             for col, line in runs:
                 dr.line(line, fill=col, width=lw, joint="curve")
                 for x, y in (line[0], line[-1]):
                     dr.ellipse([x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2], fill=col)
-            img = img.resize((W, W), PILImage.Resampling.LANCZOS)
-            dr = ImageDraw.Draw(img)
+            route = img.resize((W, W), PILImage.Resampling.LANCZOS)
+            base = _basemap(W, W, fr.scale / S, (fr.ox - fr.x0 * fr.scale) / S,
+                            (fr.oy - fr.y0 * fr.scale) / S)
+            img = PILImage.alpha_composite(
+                (base or PILImage.new("RGB", (W, W), _MAP_BG)).convert("RGBA"), route)
             if mode == "hr_zone":
+                img = _panel(img, (12, W - 52, 12 + 5 * 80 + 4, W - 12))
+                dr = ImageDraw.Draw(img)
                 x = 24
                 for i, c in enumerate(_ZONE_RGB):
                     dr.rectangle([x, W - 40, x + 18, W - 22], fill=c)
-                    dr.text((x + 24, W - 44), f"Z{i + 1}", fill=(200, 200, 200), font=_font(20))
+                    dr.text((x + 24, W - 44), f"Z{i + 1}", fill=(220, 220, 220), font=_font(20))
                     x += 80
             else:
-                dr.text((24, W - 44), _plain(f"azul {_pace(lo_s)}/km a rojo {_pace(hi_s)}/km"),
-                        fill=(200, 200, 200), font=_font(20))
+                label = _plain(f"azul {_pace(lo_s)}/km a rojo {_pace(hi_s)}/km")
+                img = _panel(img, (12, W - 52, 36 + int(ImageDraw.Draw(img).textlength(
+                    label, font=_font(20))), W - 12))
+                ImageDraw.Draw(img).text((24, W - 44), label, fill=(220, 220, 220),
+                                         font=_font(20))
+            if base:
+                img = _attribution(img)
+            img = img.convert("RGB")
             info = {"activity_id": aid, "color_by": mode, "privacy_m": privacy_m,
-                    "points": len(pts)}
+                    "points": len(pts), "basemap": bool(base)}
             if mode == "hr_zone":
                 tot = sum(counts) or 1
                 info["share_by_zone_pct"] = {f"Z{i + 1}": round(c / tot * 100) for i, c

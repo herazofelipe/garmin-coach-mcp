@@ -41,3 +41,12 @@ def fake_garmin(monkeypatch):
         monkeypatch.setattr(server, "_call", fake)
         return calls
     return install
+
+
+@pytest.fixture(autouse=True)
+def no_basemap_network(monkeypatch):
+    """Map tiles are never downloaded in tests: without a fake tile the images have no basemap."""
+    def offline(z, x, y):
+        raise OSError("no network in tests")
+    monkeypatch.setattr(server, "_fetch_tile", offline)
+    monkeypatch.setattr(server, "_basemap_cache", {})

@@ -139,3 +139,65 @@ def test_route_colour_runs_are_joined(m, garmin_maps, monkeypatch):
     assert out["color_by"] == "hr_zone"
     assert calls and max(calls) > 2          # al menos un tramo de varios puntos
     assert len(calls) < 400                  # muchos menos trazos que segmentos (~800)
+
+
+def _solid_tile(rgb=(40, 90, 200)):
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (512, 512), rgb).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _png_of(out):
+    import io
+    from PIL import Image
+    return Image.open(io.BytesIO(base64.b64decode(out["png_base64"]))).convert("RGB")
+
+
+def test_route_map_draws_basemap_under_route(m, garmin_maps, monkeypatch):
+    asked = []
+
+    def fake_tile(z, x, y):
+        asked.append((z, x, y))
+        return _solid_tile()
+    monkeypatch.setattr(m, "_fetch_tile", fake_tile)
+    out = m.garmin_route_map(activity_id="503", include_png=True)
+    assert out["basemap"] is True and asked
+    assert len(set(asked)) <= m.MAP_BASEMAP_MAX_TILES
+    img = _png_of(out)
+    assert img.getpixel((500, 5)) == (40, 90, 200)          # el fondo es el mapa
+    _no_coordinates({k: v for k, v in out.items() if k != "png_base64"})
+    # Los cuadros quedan en memoria: la segunda imagen no vuelve a pedirlos.
+    n = len(asked)
+    m.garmin_route_map(activity_id="503", include_png=True)
+    assert len(asked) == n
+
+
+def test_route_map_without_tiles_falls_back_to_plain_background(m, garmin_maps):
+    out = m.garmin_route_map(activity_id="503", include_png=True)
+    assert out["basemap"] is False
+    assert _png_of(out).getpixel((500, 5)) == m._MAP_BG
+
+
+def test_basemap_can_be_switched_off(m, garmin_maps, monkeypatch):
+    monkeypatch.setattr(m, "_fetch_tile", lambda z, x, y: _solid_tile())
+    monkeypatch.setenv("MAP_BASEMAP", "0")
+    assert m.garmin_route_map(activity_id="503", include_png=True)["basemap"] is False
+
+
+def test_tiles_image_shows_streets_through_the_squares(m, garmin_maps, monkeypatch):
+    monkeypatch.setattr(m, "_fetch_tile", lambda z, x, y: _solid_tile((200, 200, 200)))
+    out = m.garmin_map_tiles(include_png=True)
+    assert out["basemap"] is True
+    img = _png_of(out)
+    assert img.getpixel((500, 500 // 8)) != m._MAP_BG or img.getpixel((990, 500)) == (200, 200, 200)
+
+
+def test_basemap_zoom_keeps_tile_count_bounded(m, monkeypatch):
+    monkeypatch.setattr(m, "_fetch_tile", lambda z, x, y: _solid_tile())
+    # Un área enorme (escala pequeña) y una diminuta (escala enorme): siempre pocos cuadros.
+    for scale in (2_000, 5e6, 5e9):
+        img = m._basemap(1000, 1000, scale, -0.3 * scale, -0.4 * scale)
+        assert img is not None and img.size == (1000, 1000)
+    assert len(m._basemap_cache) <= 3 * m.MAP_BASEMAP_MAX_TILES
