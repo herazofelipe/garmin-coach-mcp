@@ -81,6 +81,9 @@ bundle includes the two skills for $8 instead of $10.
 | DFA α1 | `garmin_hrv_dfa`: DFA α1 of heart-rate variability in a session from the FIT file's beat intervals (chest strap and "Log HRV" on the watch): artifacts, minutes per band, first vs last third, and the HR where α1 crosses 0.75 and 0.5 after a ramp |
 | Power curve | `garmin_power_curve`: best running power for 1 to 60 min, last 6 weeks against before, and critical power (CP, W') from the 3-20 min bests |
 | Best efforts | `garmin_best_efforts`: fastest 400 m, 1 km, mile, 3, 5, 10, 15 km, half, 30 km and marathon inside any stretch of your runs (or of one run), top 3 per distance and last 6 weeks against before |
+| Effective VO2max | `garmin_effective_vo2max`: VO2max per run from grade-adjusted pace and HR (Daniels and Gilbert; Swain), 30-day value and weekly trend, Garmin's VO2max beside it, race predictions for 5 km to marathon, calibrated with races marked in Garmin |
+| Fitness monitor | `garmin_fitness_monitor`: fitness (42 d), fatigue (7 d), form % with its zone, acute:chronic ratio, monotony and strain (Foster), weekly table |
+| Running volume | `garmin_running_volume`: rolling 7, 28 and 365-day km, last 12 weeks, and year comparison (km to date, by month, cumulative week by week) |
 | Quality sessions | `garmin_quality_sessions`: each run labelled race, intervals, threshold, tempo or easy (with the reason), long runs, weekly quality count, easy/moderate/hard split and back-to-back hard days |
 
 **Session weather** (`include_weather=true` in the activity analysis): Garmin uses its nearest

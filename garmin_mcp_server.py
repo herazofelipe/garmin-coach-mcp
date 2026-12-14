@@ -6251,6 +6251,411 @@ def garmin_quality_sessions(weeks: int = 8, include_easy: bool = False) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Herramientas — VO2max efectivo y predicción de carreras (LECTURA)
+# --------------------------------------------------------------------------- #
+# VO2max efectivo de cada carrera con su ritmo y su FC media, como Runalyze:
+#   VO2 del ritmo (ml/kg/min) = -4,60 + 0,182258·v + 0,000104·v²   (v en m/min;
+#       Daniels y Gilbert 1979)
+#   % del VO2max = (%FCmáx - 37,182) / 0,6463                       (Swain 1994)
+#   VO2max efectivo = VO2 del ritmo / % del VO2max
+# Ritmo ajustado por pendiente (GAP de Garmin) cuando lo hay. FC máxima: la que usan tus zonas
+# de Garmin. Forma actual: media de los últimos 30 días ponderada por duración. Con
+# competencias marcadas en Garmin se calibra con un factor (VDOT de la mejor competencia /
+# su VO2max efectivo), como el factor de corrección de Runalyze; sin ellas el factor es 1.
+# Predicción: el tiempo t en que VO2 del ritmo = VDOT · %sostenible(t), con
+#   %sostenible(t) = 0,8 + 0,1894393·e^(-0,012778·t) + 0,2989558·e^(-0,1932605·t)  (t en min).
+VO2_MIN_MIN = 20.0          # carreras de 20 min o más
+VO2_MIN_HR_PCT = 65.0       # con FC media de al menos el 65 % de la máxima (por debajo Swain
+                            # exagera el VO2max)
+VO2_SHAPE_DAYS = 30
+VO2_RANGE = (20.0, 90.0)    # fuera de esto es un error de datos
+RACE_DISTANCES = ((5000, "5 km"), (10000, "10 km"), (21097.5, "Media maratón"),
+                  (42195, "Maratón"))
+
+
+def _vo2_of_speed(v_m_min: float) -> float:
+    return -4.60 + 0.182258 * v_m_min + 0.000104 * v_m_min ** 2
+
+
+def _sustainable(t_min: float) -> float:
+    return (0.8 + 0.1894393 * math.exp(-0.012778 * t_min)
+            + 0.2989558 * math.exp(-0.1932605 * t_min))
+
+
+def _vdot_from_race(meters: float, seconds: float) -> Optional[float]:
+    if not meters or not seconds or seconds <= 0:
+        return None
+    t = seconds / 60.0
+    return _vo2_of_speed(meters / t) / _sustainable(t)
+
+
+def _race_time(vdot: float, meters: float) -> Optional[float]:
+    """Segundos para correr `meters` con ese VDOT (bisección; la función es monótona)."""
+    if not vdot or vdot <= 0:
+        return None
+    lo, hi = 1.0, 2000.0                      # minutos
+    f = lambda t: _vo2_of_speed(meters / t) - vdot * _sustainable(t)  # noqa: E731
+    if f(lo) < 0 or f(hi) > 0:
+        return None
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if f(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    return round(hi * 60, 1)
+
+
+def _effective_vo2(speed_mps: Optional[float], avg_hr: Optional[float],
+                   max_hr: Optional[float]) -> Optional[float]:
+    if not speed_mps or not avg_hr or not max_hr or speed_mps <= 0:
+        return None
+    hr_pct = avg_hr / max_hr * 100
+    if hr_pct < VO2_MIN_HR_PCT or hr_pct > 100:
+        return None
+    vo2_pct = (hr_pct - 37.182) / 0.6463
+    if vo2_pct <= 0:
+        return None
+    val = _vo2_of_speed(speed_mps * 60) / (vo2_pct / 100)
+    return round(val, 1) if VO2_RANGE[0] <= val <= VO2_RANGE[1] else None
+
+
+def _run_max_hr() -> tuple[Optional[float], str]:
+    """FC máxima de las zonas de carrera de Garmin (o de las generales)."""
+    try:
+        zones = _call("get_heart_rate_zones") or []
+        zones = zones if isinstance(zones, list) else [zones]
+        for sport in ("RUNNING", "DEFAULT"):
+            z = _zone_entry(zones, sport)
+            if z and _num(z.get("maxHeartRateUsed")):
+                return float(z["maxHeartRateUsed"]), f"zonas de Garmin ({sport.lower()})"
+    except Exception:  # noqa: BLE001
+        pass
+    return None, "sin FC máxima en Garmin"
+
+
+def _vo2_rows(acts: list, max_hr: float) -> list[dict]:
+    rows = []
+    for a in acts:
+        if ((a.get("activityType") or {}).get("typeKey")) not in POWER_RUN_TYPES:
+            continue
+        mins = (a.get("duration") or 0) / 60.0
+        if mins < VO2_MIN_MIN:
+            continue
+        gap = a.get("avgGradeAdjustedSpeed")
+        speed = gap if isinstance(gap, (int, float)) and gap > 0 else a.get("averageSpeed")
+        eff = _effective_vo2(speed, a.get("averageHR"), max_hr)
+        if eff is None:
+            continue
+        rows.append({"date": str(a.get("startTimeLocal") or "")[:10],
+                     "activity_id": str(a.get("activityId")), "name": a.get("activityName"),
+                     "minutes": round(mins, 1), "vo2max_eff": eff,
+                     "pace_used": _pace(speed), "grade_adjusted": speed is gap,
+                     "avg_hr": a.get("averageHR"), "race": _is_race(a),
+                     "distance_m": a.get("distance"), "duration_s": a.get("duration"),
+                     "garmin_vo2max": a.get("vO2MaxValue")})
+    rows.sort(key=lambda r: r["date"])
+    return rows
+
+
+def _shape(rows: list, day: _date, days: int = VO2_SHAPE_DAYS) -> Optional[float]:
+    start = (day - timedelta(days=days - 1)).isoformat()
+    win = [r for r in rows if start <= r["date"] <= day.isoformat()]
+    w = sum(r["minutes"] for r in win)
+    return round(sum(r["vo2max_eff"] * r["minutes"] for r in win) / w, 1) if w else None
+
+
+def _race_factor(rows: list) -> Optional[dict]:
+    best = None
+    for r in rows:
+        if not r["race"]:
+            continue
+        vd = _vdot_from_race(r["distance_m"], r["duration_s"])
+        if vd and (best is None or vd > best["vdot"]):
+            best = {"vdot": round(vd, 1), "factor": round(vd / r["vo2max_eff"], 3),
+                    "date": r["date"], "name": r["name"]}
+    return best
+
+
+@_bg_tool(name="garmin_effective_vo2max",
+          annotations={"title": "VO2max efectivo y predicción de carreras", **_RO})
+def garmin_effective_vo2max(days: int = 180) -> dict:
+    """VO2max efectivo (como Runalyze): uno por carrera con su ritmo ajustado por pendiente y
+    su FC media frente a tu FC máxima de Garmin, tu forma actual (media de 30 días ponderada
+    por duración), su tendencia semanal en el periodo (days: 42 a 730), el VO2max de Garmin
+    para comparar y la predicción de 5 km, 10 km, media y maratón. Si marcaste competencias
+    en Garmin, se calibra con la mejor. Solo carreras de 20 min o más con FC media de al
+    menos el 65 % de la máxima; la cinta queda fuera. Solo lectura.
+
+    Fórmulas de Daniels y Gilbert (1979) y Swain (1994). El calor, la deshidratación y la
+    altitud suben la FC y bajan el valor: compara contigo mismo en condiciones parecidas. La
+    predicción vale para la altitud a la que entrenas; la de maratón supone que entrenaste el
+    volumen para correrla.
+    """
+    try:
+        days = max(42, min(int(days), 730))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=days + VO2_SHAPE_DAYS)
+        max_hr, hr_src = _run_max_hr()
+        if not max_hr:
+            return {"error": "No encontré tu FC máxima en las zonas de Garmin; sin ella no se "
+                             "puede calcular el VO2max efectivo."}
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+                     "running") or []
+        rows = _vo2_rows(acts, max_hr)
+        cal = _race_factor(rows)
+        factor = cal["factor"] if cal else 1.0
+        shape_raw = _shape(rows, end)
+        shape = round(shape_raw * factor, 1) if shape_raw else None
+        trend = []
+        d = end
+        period_start = end - timedelta(days=days)
+        while d >= period_start:
+            s = _shape(rows, d)
+            garmin = [r["garmin_vo2max"] for r in rows
+                      if r["garmin_vo2max"] and r["date"] <= d.isoformat()]
+            trend.append({"week_ending": d.isoformat(),
+                          "vo2max_eff": round(s * factor, 1) if s else None,
+                          "garmin_vo2max": garmin[-1] if garmin else None})
+            d -= timedelta(days=7)
+        trend.reverse()
+        preds = []
+        for meters, label in RACE_DISTANCES:
+            secs = _race_time(shape, meters) if shape else None
+            preds.append({"distance": label, "time": _clock(secs), "seconds": secs,
+                          "pace_min_km": _pace(meters / secs) if secs else None})
+        in_period = [r for r in rows if r["date"] >= period_start.isoformat()]
+        return {"period": {"start": period_start.isoformat(), "end": end.isoformat()},
+                "max_hr": max_hr, "max_hr_source": hr_src,
+                "vo2max_eff_now": shape, "runs_last_30_days":
+                    sum(1 for r in rows if r["date"] >= (end - timedelta(days=29)).isoformat()),
+                "calibration": cal or {"factor": 1.0, "note": (
+                    "Sin competencias marcadas en Garmin: factor 1. Marca tus carreras como "
+                    "competencia (garmin_update_activity) para calibrar.")},
+                "garmin_vo2max_latest": next((r["garmin_vo2max"] for r in reversed(rows)
+                                              if r["garmin_vo2max"]), None),
+                "race_predictions": preds,
+                "weekly_trend": trend,
+                "runs": [{k: v for k, v in r.items() if k not in ("distance_m", "duration_s")}
+                         for r in in_period],
+                "note": ("VO2max efectivo: ritmo (ajustado por pendiente) frente a tu FC media "
+                         "(Daniels y Gilbert 1979; Swain 1994), como Runalyze. Calor, "
+                         "deshidratación, fatiga y altitud suben la FC y bajan el valor: mira "
+                         "la tendencia, no una carrera suelta. La predicción vale para la "
+                         "altitud a la que entrenas; la de maratón supone el volumen para "
+                         "correrla. Indicador de entrenamiento, no un dispositivo médico.")}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
+# Herramientas — monitor de forma y fatiga (LECTURA)
+# --------------------------------------------------------------------------- #
+# Con la carga de entrenamiento de Garmin de cada actividad (EPOC, todas las actividades):
+# estado físico = media exponencial de 42 días, fatiga = de 7 días, forma = estado físico
+# menos fatiga del día anterior, en % del estado físico (zonas de Intervals.icu). Arranca con
+# la carga media de las primeras 6 semanas de la ventana de 12 meses, igual que el tablero.
+# Además: relación aguda:crónica (carga de 7 días / media semanal de 28 días), monotonía
+# (media / desviación estándar de la carga diaria de 7 días) y tensión (carga de 7 días ×
+# monotonía), de Foster (1998).
+FORM_ZONES = ((20, None, "transición", "perdiendo estado físico"),
+              (5, 20, "fresco", "listo para competir"),
+              (-10, 5, "zona gris", "mantienes"),
+              (-30, -10, "entrenando", "zona óptima de entrenamiento"),
+              (None, -30, "riesgo alto", "la carga sube muy rápido"))
+MONOTONY_HIGH = 2.0
+
+
+def _form_zone(pct: Optional[float]) -> Optional[dict]:
+    if pct is None:
+        return None
+    for lo, hi, name, meaning in FORM_ZONES:
+        if (lo is None or pct >= lo) and (hi is None or pct < hi):
+            return {"zone": name, "meaning": meaning}
+    return None
+
+
+def _daily_load(acts: list) -> dict[str, float]:
+    by: dict[str, float] = {}
+    for a in acts:
+        load = a.get("activityTrainingLoad")
+        if not isinstance(load, (int, float)) or isinstance(load, bool):
+            continue
+        day = str(a.get("startTimeLocal") or "")[:10]
+        if day:
+            by[day] = by.get(day, 0.0) + float(load)
+    return by
+
+
+def _fitness_series(by_day: dict[str, float], end: _date) -> list[dict]:
+    if not by_day:
+        return []
+    d0 = _date.fromisoformat(min(by_day))
+    seq = []
+    d = d0
+    while d <= end:
+        seq.append(d.isoformat())
+        d += timedelta(days=1)
+    seed_days = seq[:42]
+    seed = sum(by_day.get(k, 0.0) for k in seed_days) / len(seed_days)
+    ctl = atl = seed
+    out = []
+    for k in seq:
+        form, prev_ctl = ctl - atl, ctl
+        load = by_day.get(k, 0.0)
+        ctl += (load - ctl) / 42
+        atl += (load - atl) / 7
+        out.append({"date": k, "load": round(load), "fitness": round(ctl, 1),
+                    "fatigue": round(atl, 1), "form": round(form, 1),
+                    "form_pct": round(form / prev_ctl * 100, 1) if prev_ctl > 0 else None})
+    return out
+
+
+def _monotony(loads: list[float]) -> tuple[Optional[float], Optional[float]]:
+    if len(loads) < 7:
+        return None, None
+    m = sum(loads) / len(loads)
+    sd = (sum((x - m) ** 2 for x in loads) / len(loads)) ** 0.5
+    if sd == 0:
+        return None, None
+    mono = m / sd
+    return round(mono, 2), round(sum(loads) * mono)
+
+
+@_bg_tool(name="garmin_fitness_monitor",
+          annotations={"title": "Monitor de forma y fatiga", **_RO})
+def garmin_fitness_monitor(days: int = 90, include_series: bool = False) -> dict:
+    """Monitor de forma y fatiga con la carga de Garmin de todas tus actividades: estado
+    físico (42 días), fatiga (7 días), forma en % del estado físico con su zona (transición,
+    fresco, zona gris, entrenando, riesgo alto), relación aguda:crónica, monotonía y tensión
+    de los últimos 7 días, y una tabla semanal del periodo (days: 28 a 365). Con
+    include_series=true agrega la serie diaria. Mismo cálculo que el tablero. Solo lectura.
+
+    Monotonía de 2 o más con carga alta se asocia a enfermedad y mal rendimiento (Foster
+    1998). La carga de Garmin es EPOC, no TSS: compara tendencias y zonas, no números con
+    otras apps. Indicador de entrenamiento, no un dispositivo médico.
+    """
+    try:
+        days = max(28, min(int(days), 365))
+        end = _date.fromisoformat(_d(None))
+        start = end - timedelta(days=365)
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat()) or []
+        series = _fitness_series(_daily_load(acts), end)
+        if not series:
+            return {"error": "Garmin no trajo carga de entrenamiento en tus actividades."}
+        today = series[-1]
+        last7 = [r["load"] for r in series[-7:]]
+        last28 = [r["load"] for r in series[-28:]]
+        mono, strain = _monotony(last7)
+        acute, chronic_wk = sum(last7), sum(last28) / 4
+        period = [r for r in series if r["date"] >= (end - timedelta(days=days)).isoformat()]
+        weeks: dict[str, list] = {}
+        for r in period:
+            d = _date.fromisoformat(r["date"])
+            weeks.setdefault((d - timedelta(days=d.weekday())).isoformat(), []).append(r)
+        weekly = []
+        for monday in sorted(weeks):
+            rs = weeks[monday]
+            wm, ws = _monotony([r["load"] for r in rs])
+            weekly.append({"week_of": monday, "load": sum(r["load"] for r in rs),
+                           "fitness": rs[-1]["fitness"], "fatigue": rs[-1]["fatigue"],
+                           "form_pct": rs[-1]["form_pct"], "monotony": wm, "strain": ws})
+        out = {"date": today["date"], "fitness": today["fitness"], "fatigue": today["fatigue"],
+               "form": today["form"], "form_pct": today["form_pct"],
+               "form_zone": _form_zone(today["form_pct"]),
+               "load_7d": round(acute), "load_28d_weekly_avg": round(chronic_wk),
+               "acwr": round(acute / chronic_wk, 2) if chronic_wk > 0 else None,
+               "monotony_7d": mono, "strain_7d": strain,
+               "monotony_high": bool(mono and mono >= MONOTONY_HIGH),
+               "weekly": weekly,
+               "note": ("Estado físico, fatiga y forma: medias exponenciales de 42 y 7 días de "
+                        "la carga de Garmin (Banister; zonas de forma de Intervals.icu). "
+                        "Monotonía y tensión: Foster 1998. La carga de Garmin es EPOC, no TSS. "
+                        "Indicador de entrenamiento, no un dispositivo médico.")}
+        if include_series:
+            out["series"] = period
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
+# Herramientas — kilometraje móvil y comparación entre años (LECTURA)
+# --------------------------------------------------------------------------- #
+VOLUME_MAX_YEARS = 5
+
+
+@_bg_tool(name="garmin_running_volume",
+          annotations={"title": "Kilometraje móvil y comparación de años", **_RO})
+def garmin_running_volume(years: int = 3) -> dict:
+    """Kilometraje de carrera: móvil de 7, 28 y 365 días, las últimas 12 semanas, y la
+    comparación entre años (years: 1 a 5): por año, km totales, km a la misma fecha de hoy,
+    carreras, km por mes y el acumulado semana a semana para dibujar las curvas una sobre
+    otra. Incluye cinta. Solo lectura."""
+    try:
+        years = max(1, min(int(years), VOLUME_MAX_YEARS))
+        end = _date.fromisoformat(_d(None))
+        first = _date(end.year - years + 1, 1, 1)
+        start = min(first, end - timedelta(days=365))
+        acts = _call("get_activities_by_date", start.isoformat(), end.isoformat(),
+                     "running") or []
+        km_day: dict[str, float] = {}
+        n_day: dict[str, int] = {}
+        for a in acts:
+            day = str(a.get("startTimeLocal") or "")[:10]
+            km = (a.get("distance") or 0) / 1000.0
+            if day and km > 0:
+                km_day[day] = km_day.get(day, 0.0) + km
+                n_day[day] = n_day.get(day, 0) + 1
+
+        def km_between(d0: _date, d1: _date) -> float:
+            a0, a1 = d0.isoformat(), d1.isoformat()
+            return round(sum(v for k, v in km_day.items() if a0 <= k <= a1), 1)
+
+        rolling = {"km_7d": km_between(end - timedelta(days=6), end),
+                   "km_28d": km_between(end - timedelta(days=27), end),
+                   "km_365d": km_between(end - timedelta(days=364), end)}
+        rolling["weekly_avg_28d"] = round(rolling["km_28d"] / 4, 1)
+        monday = end - timedelta(days=end.weekday())
+        last12 = [{"week_of": (monday - timedelta(weeks=i)).isoformat(),
+                   "km": km_between(monday - timedelta(weeks=i),
+                                    monday - timedelta(weeks=i) + timedelta(days=6))}
+                  for i in range(11, -1, -1)]
+        per_year = []
+        for y in range(first.year, end.year + 1):
+            y0, y1 = _date(y, 1, 1), _date(y, 12, 31)
+            try:
+                same = _date(y, end.month, end.day)
+            except ValueError:              # 29 de febrero
+                same = _date(y, end.month, 28)
+            stop = min(y1, end)
+            cum, acc, wk = [], 0.0, 0
+            d = y0
+            while d <= stop:
+                acc += km_day.get(d.isoformat(), 0.0)
+                if d.weekday() == 6 or d == stop:
+                    wk += 1
+                    cum.append({"week": wk, "date": d.isoformat(), "km": round(acc, 1)})
+                d += timedelta(days=1)
+            months = [km_between(_date(y, m, 1), (_date(y + (m == 12), m % 12 + 1, 1)
+                                                  - timedelta(days=1))) for m in range(1, 13)]
+            per_year.append({"year": y, "km_total": km_between(y0, stop),
+                             "km_to_date": km_between(y0, same),
+                             "runs": sum(v for k, v in n_day.items()
+                                         if y0.isoformat() <= k <= stop.isoformat()),
+                             "km_by_month": months, "cumulative_weekly": cum})
+        cur, prev = per_year[-1], (per_year[-2] if len(per_year) > 1 else None)
+        return {"date": end.isoformat(), "rolling": rolling, "last_12_weeks": last12,
+                "years": per_year,
+                "this_year_vs_last_to_date_km": (round(cur["km_to_date"] - prev["km_to_date"], 1)
+                                                 if prev else None),
+                "note": "Solo carreras (calle, pista, trail y cinta). km a la misma fecha = del "
+                        "1 de enero al mismo día y mes de hoy en cada año."}
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
 # Herramientas — DFA α1 de la VFC durante la sesión (LECTURA)
 # --------------------------------------------------------------------------- #
 # DFA α1 (análisis de fluctuación sin tendencia, escala corta 4-16 latidos) sobre los

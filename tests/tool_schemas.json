@@ -291,6 +291,30 @@
   "properties": {},
   "type": "object"
  },
+ "garmin_effective_vo2max": {
+  "additionalProperties": false,
+  "properties": {
+   "days": {
+    "default": 180,
+    "type": "integer"
+   }
+  },
+  "type": "object"
+ },
+ "garmin_fitness_monitor": {
+  "additionalProperties": false,
+  "properties": {
+   "days": {
+    "default": 90,
+    "type": "integer"
+   },
+   "include_series": {
+    "default": false,
+    "type": "boolean"
+   }
+  },
+  "type": "object"
+ },
  "garmin_get_activities_by_date": {
   "additionalProperties": false,
   "properties": {
@@ -1074,6 +1098,16 @@
    "scheduled_id",
    "new_date"
   ],
+  "type": "object"
+ },
+ "garmin_running_volume": {
+  "additionalProperties": false,
+  "properties": {
+   "years": {
+    "default": 3,
+    "type": "integer"
+   }
+  },
   "type": "object"
  },
  "garmin_schedule_workout": {

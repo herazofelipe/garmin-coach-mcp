@@ -69,6 +69,10 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - Quality sessions: `garmin_quality_sessions` (each run labelled race, intervals, threshold,
   tempo or easy, long runs, weekly easy/moderate/hard split, back-to-back hard days). The label
   follows Garmin's data, not the plan.
+- Effective VO2max: `garmin_effective_vo2max` (per run from pace and HR, 30-day value, race
+  predictions). Read the trend; heat and altitude lower it.
+- Form and fatigue: `garmin_fitness_monitor`. Volume: `garmin_running_volume` (rolling km and
+  year comparison).
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
   do not recreate it. To fix one: confirm with the user, delete the old one, create the new one.
 - **Always confirm with the user before deleting anything.** Never delete activities.
