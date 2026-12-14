@@ -5,7 +5,7 @@ import pytest
 
 
 def _run(blocks, step=2.0):
-    """blocks: [(seconds, m/s), ...] -> (cumulative distance m, timer s)."""
+    """blocks: [(seconds, m/s), ...] -> (cumulative distance m, elapsed s)."""
     dist, tim, d, t = [0.0], [0.0], 0.0, 0.0
     for secs, v in blocks:
         for _ in range(int(secs / step)):
@@ -18,7 +18,7 @@ def _run(blocks, step=2.0):
 
 def _details(dist, tim):
     return {"metricDescriptors": [{"key": "sumDistance", "metricsIndex": 0},
-                                  {"key": "sumDuration", "metricsIndex": 1},
+                                  {"key": "sumElapsedDuration", "metricsIndex": 1},
                                   {"key": "directHeartRate", "metricsIndex": 2}],
             "activityDetailMetrics": [{"metrics": [d, t, 150]} for d, t in zip(dist, tim)]}
 
@@ -58,13 +58,32 @@ def test_standing_still_makes_it_slower_not_faster(m):
     assert b[1609.344] == pytest.approx(1609.344 / 4 + 60, abs=2)   # mile crosses the stop
 
 
-def test_series_reads_timer_and_skips_bad_rows(m):
+def test_series_reads_elapsed_and_skips_bad_rows(m):
     dist, tim = _run([(400, 3.0)])
     det = _details(dist, tim)
     det["activityDetailMetrics"][5]["metrics"][0] = None
     det["activityDetailMetrics"][6]["metrics"][0] = -5.0     # goes backwards
     d, t = m._dist_time_series(det)
     assert len(d) == len(dist) - 2 and d == sorted(d)
+
+
+def test_auto_pause_counts_so_reps_are_not_joined(m):
+    # 2 x 1 km at 4 m/s with a 120-s auto-pause between them: the timer skips the pause,
+    # elapsed time does not. The 2 km mark must include the stop.
+    d1, t1 = _run([(250, 4.0)])
+    d2, t2 = _run([(250, 4.0)])
+    dist = d1 + [d1[-1] + x for x in d2[1:]]
+    elapsed = t1 + [t1[-1] + 120 + x for x in t2[1:]]
+    timer = t1 + [t1[-1] + x for x in t2[1:]]
+    det = {"metricDescriptors": [{"key": "sumDistance", "metricsIndex": 0},
+                                 {"key": "sumDuration", "metricsIndex": 1},
+                                 {"key": "sumElapsedDuration", "metricsIndex": 2}],
+           "activityDetailMetrics": [{"metrics": [d, a, b]}
+                                     for d, a, b in zip(dist, timer, elapsed)]}
+    d, t = m._dist_time_series(det)
+    b = m._best_efforts(d, t)
+    assert b[1000] == pytest.approx(250, abs=1)
+    assert b[1609.344] == pytest.approx(1609.344 / 4 + 120, abs=2)
 
 
 def test_clock_format(m):

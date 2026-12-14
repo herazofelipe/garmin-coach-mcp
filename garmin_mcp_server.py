@@ -5815,9 +5815,11 @@ def garmin_power_curve(days: int = 90, include_treadmill: bool = False,
 # carreras, no solo en carreras completas de esa distancia. Se calcula en el servidor con la
 # serie distancia-tiempo de cada actividad (get_activity_details): para cada punto de partida
 # se busca dónde se completa la distancia y se interpola el tiempo entre las dos muestras
-# vecinas. Tiempo del cronómetro (sumDuration): la auto-pausa no cuenta; una parada sin
-# auto-pausa sí cuenta (el resultado queda más lento, nunca más rápido). Un salto del GPS
-# (más de 12 m/s entre dos muestras) invalida las ventanas que lo contienen.
+# vecinas. Tiempo real transcurrido (sumElapsedDuration o la marca de tiempo): una parada o
+# una auto-pausa dentro del tramo cuenta, como en los récords de Garmin. Con el tiempo del
+# cronómetro, un tramo de 3-5 km de unas series uniría repeticiones saltándose las pausas y
+# saldría más rápido de lo corrido. Un salto del GPS (más de 12 m/s entre dos muestras)
+# invalida las ventanas que lo contienen.
 EFFORT_DISTANCES = ((400, "400 m"), (1000, "1 km"), (1609.344, "1 milla"),
                     (3000, "3 km"), (5000, "5 km"), (10000, "10 km"), (15000, "15 km"),
                     (21097.5, "Media maratón"), (30000, "30 km"), (42195, "Maratón"))
@@ -5840,17 +5842,19 @@ def _clock(seconds: Optional[float]) -> Optional[str]:
 def _dist_time_series(details: dict) -> tuple[list, list]:
     """(distancia acumulada en m, tiempo en s) de get_activity_details.
 
-    Tiempo: cronómetro (sumDuration, sin auto-pausa); si no está, tiempo transcurrido o la
-    marca de tiempo. Solo pares numéricos, con tiempo y distancia que no retroceden."""
+    Tiempo: transcurrido (sumElapsedDuration; si no está, la marca de tiempo; el cronómetro
+    sumDuration solo como último recurso). Solo pares numéricos, con tiempo y distancia que no
+    retroceden."""
     descs = details.get("metricDescriptors") or []
     rows = details.get("activityDetailMetrics") or []
     idx = {(d.get("key") or "").lower(): d.get("metricsIndex") for d in descs
            if d.get("key") and d.get("metricsIndex") is not None}
     di = idx.get("sumdistance")
-    ti = next((idx[k] for k in ("sumduration", "sumelapsedduration") if k in idx), None)
-    scale = 1.0
+    ti, scale = idx.get("sumelapsedduration"), 1.0
     if ti is None and "directtimestamp" in idx:
         ti, scale = idx["directtimestamp"], 1000.0
+    if ti is None:
+        ti = idx.get("sumduration")
     if di is None or ti is None:
         return [], []
     dist, tim = [], []
@@ -5980,8 +5984,8 @@ def garmin_best_efforts(days: int = 180, activity_id: Optional[str] = None,
     distancia sale del acelerómetro). Lee hasta max_activities carreras (5 a 80): primero
     competencias y sesiones duras, luego las más rápidas y las más largas. Solo lectura.
 
-    Tiempo del cronómetro (la auto-pausa no cuenta; una parada sin auto-pausa sí). Distancia
-    del GPS del reloj: en pista o con edificios altos puede variar ±1-2 %. Garmin reduce la
+    Tiempo real transcurrido: una parada o una auto-pausa dentro del tramo cuenta, como en los
+    récords de Garmin (nunca sale más rápido de lo corrido). Distancia del GPS del reloj: en pista o con edificios altos puede variar ±1-2 %. Garmin reduce la
     serie a unos 2000 puntos, así que en 400 m el error típico es de 1-2 s.
     """
     try:
