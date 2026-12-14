@@ -6218,7 +6218,7 @@ def garmin_quality_sessions(weeks: int = 8, include_easy: bool = False) -> dict:
         rows = _quality_runs(acts)
         hard = _hard_days(rows)
         last_q = max((r["date"] for r in rows if r["quality"]), default=None)
-        n_weeks = max(1, weeks)
+        n_weeks = (weeks - 1) + (end.weekday() + 1) / 7.0   # la semana en curso cuenta por días
         out = {"period": {"start": start.isoformat(), "end": end.isoformat(), "weeks": weeks},
                "runs": len(rows),
                "quality_sessions": sum(r["quality"] for r in rows),

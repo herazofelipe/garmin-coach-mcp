@@ -181,3 +181,12 @@ def test_quality_without_zones_warns(m, fake_garmin):
     out = m.garmin_quality_sessions(weeks=2)
     assert out["sessions"][0]["kind"] == "tempo" and "zones_note" in out
     assert out["intensity"] is None
+
+
+def test_quality_per_week_counts_current_week_by_days(m, fake_garmin, monkeypatch):
+    monkeypatch.setattr(m, "_d", lambda v: "2026-12-14")            # a Monday
+    acts = [_act("2026-12-09", 50, 10, label="VO2MAX", aid=1),
+            _act("2026-12-02", 50, 10, label="TEMPO", aid=2)]
+    fake_garmin({"get_activities_by_date": acts})
+    out = m.garmin_quality_sessions(weeks=2)
+    assert out["quality_per_week"] == round(2 / (1 + 1 / 7), 1)
