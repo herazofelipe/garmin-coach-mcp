@@ -61,7 +61,7 @@ bundle includes the two skills for $8 instead of $10.
 `garmin_login_colab.ipynb` in Google Colab from your phone. Paste the printed value into
 `GARMIN_TOKENS` in Render. Treat it like a password.
 
-## Tools (56)
+## Tools (57)
 
 | Group | Tools |
 |---|---|
@@ -78,6 +78,7 @@ bundle includes the two skills for $8 instead of $10.
 | Writing | create running/strength/swim workouts, inspect, delete, calendar, schedule/unschedule, `garmin_reschedule_workout` (move a session in one step), gear, set activity gear, `garmin_update_activity` (name, description, race, perceived effort, how it felt) |
 | Courses | `garmin_list_courses`; `garmin_create_course` saves a past activity's route or a GPX as a private course to follow on the watch |
 | Sleep and performance | `garmin_sleep_performance`: pace at the same heart rate after your best third of nights against your worst third |
+| DFA α1 | `garmin_hrv_dfa`: DFA α1 of heart-rate variability in a session from the FIT file's beat intervals (chest strap and "Log HRV" on the watch): artifacts, minutes per band, first vs last third, and the HR where α1 crosses 0.75 and 0.5 after a ramp |
 | Power curve | `garmin_power_curve`: best running power for 1 to 60 min, last 6 weeks against before, and critical power (CP, W') from the 3-20 min bests |
 
 **Session weather** (`include_weather=true` in the activity analysis): Garmin uses its nearest

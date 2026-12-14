@@ -915,6 +915,22 @@
   },
   "type": "object"
  },
+ "garmin_hrv_dfa": {
+  "additionalProperties": false,
+  "properties": {
+   "activity_id": {
+    "type": "string"
+   },
+   "include_series": {
+    "default": false,
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "activity_id"
+  ],
+  "type": "object"
+ },
  "garmin_inspect_workout_schema": {
   "additionalProperties": false,
   "properties": {

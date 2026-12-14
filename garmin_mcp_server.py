@@ -5791,6 +5791,266 @@ def garmin_power_curve(days: int = 90, include_treadmill: bool = False,
 
 
 # --------------------------------------------------------------------------- #
+# Herramientas — DFA α1 de la VFC durante la sesión (LECTURA)
+# --------------------------------------------------------------------------- #
+# DFA α1 (análisis de fluctuación sin tendencia, escala corta 4-16 latidos) sobre los
+# intervalos RR que el reloj guarda en el archivo FIT cuando "Registrar VFC" está activo
+# y se usa banda de pecho. α1 ≈ 1 en reposo y esfuerzo suave; cae con la intensidad:
+# 0,75 ≈ primer umbral (Rogers 2021, Front Physiol) y 0,5 ≈ segundo umbral (Rogers 2021,
+# J Funct Morphol Kinesiol). Ventanas de 2 min cada 10 s; latidos fuera de 250-2000 ms o
+# a más de un 20 % de la mediana de sus vecinos se cuentan como artefacto y se quitan;
+# una ventana con más de 5 % de artefactos no se usa. Lector FIT propio (solo mensajes
+# hrv, n.º 78): sin dependencias nuevas.
+DFA_WINDOW_S = 120
+DFA_STEP_S = 10
+DFA_MAX_ARTIFACT_PCT = 5.0
+DFA_HRVT1, DFA_HRVT2 = 0.75, 0.5
+_FIT_HRV_MSG = 78
+
+
+def _fit_rr_ms(data: bytes) -> list[float]:
+    """Intervalos RR (ms) de los mensajes hrv de un archivo FIT, en orden."""
+    import struct
+    out: list[float] = []
+    pos = 0
+    while pos + 12 <= len(data):
+        hsize = data[pos]
+        if hsize not in (12, 14) or data[pos + 8:pos + 12] != b".FIT":
+            break
+        size = struct.unpack_from("<I", data, pos + 4)[0]
+        p, end = pos + hsize, min(pos + hsize + size, len(data))
+        defs: dict[int, tuple] = {}
+        while p < end:
+            h = data[p]
+            p += 1
+            if h & 0x80:                       # cabecera de marca de tiempo comprimida
+                local, is_def, dev = (h >> 5) & 0x3, False, False
+            else:
+                local, is_def, dev = h & 0x0F, bool(h & 0x40), bool(h & 0x20)
+            if is_def:
+                arch = data[p + 1]
+                gnum = struct.unpack_from(">H" if arch else "<H", data, p + 2)[0]
+                nf = data[p + 4]
+                p += 5
+                fields = [(data[p + 3 * i], data[p + 3 * i + 1]) for i in range(nf)]
+                p += 3 * nf
+                dev_size = 0
+                if dev:
+                    nd = data[p]
+                    p += 1
+                    dev_size = sum(data[p + 3 * i + 1] for i in range(nd))
+                    p += 3 * nd
+                defs[local] = (gnum, arch, fields, dev_size)
+                continue
+            if local not in defs:
+                raise ValueError("FIT con un mensaje sin definición")
+            gnum, arch, fields, dev_size = defs[local]
+            for fnum, fsize in fields:
+                if gnum == _FIT_HRV_MSG and fnum == 0:
+                    fmt = (">" if arch else "<") + "H" * (fsize // 2)
+                    for v in struct.unpack_from(fmt, data, p):
+                        if v != 0xFFFF:
+                            out.append(float(v))
+                p += fsize
+            p += dev_size
+        pos = end + 2                          # CRC del archivo
+    return out
+
+
+def _clean_rr(rr: list[float]) -> list[tuple[float, float, bool]]:
+    """[(t_fin_s, rr_ms, valido)]: t acumulado con todos los latidos; valido=False si es
+    artefacto (fuera de rango o >20 % de la mediana de los 5 vecinos de cada lado)."""
+    out, t = [], 0.0
+    for i, v in enumerate(rr):
+        t += v / 1000.0
+        ok = 250 <= v <= 2000
+        if ok:
+            nb = [x for x in rr[max(0, i - 5):i] + rr[i + 1:i + 6] if 250 <= x <= 2000]
+            if len(nb) >= 4:
+                med = sorted(nb)[len(nb) // 2]
+                ok = abs(v - med) <= 0.2 * med
+        out.append((t, v, ok))
+    return out
+
+
+def _dfa_alpha1(rr: list[float]) -> Optional[float]:
+    n_tot = len(rr)
+    if n_tot < 50:
+        return None
+    mean = sum(rr) / n_tot
+    y, acc = [], 0.0
+    for v in rr:
+        acc += v - mean
+        y.append(acc)
+    logs = []
+    for n in range(4, 17):
+        boxes = n_tot // n
+        if boxes < 4:
+            continue
+        sk = n * (n - 1) / 2
+        sxx = sum((k - sk / n) ** 2 for k in range(n))
+        ss = 0.0
+        for b in range(boxes):
+            seg = y[b * n:(b + 1) * n]
+            sy = sum(seg)
+            sky = sum(k * v for k, v in enumerate(seg))
+            syy = sum(v * v for v in seg)
+            cxy = sky - sk * sy / n
+            ss += (syy - sy * sy / n) - cxy * cxy / sxx
+        f = math.sqrt(max(ss, 0.0) / (boxes * n))
+        if f > 0:
+            logs.append((math.log10(n), math.log10(f)))
+    if len(logs) < 5:
+        return None
+    mx = sum(a for a, _ in logs) / len(logs)
+    my = sum(b for _, b in logs) / len(logs)
+    sxx = sum((a - mx) ** 2 for a, _ in logs)
+    return sum((a - mx) * (b - my) for a, b in logs) / sxx
+
+
+def _dfa_windows(beats: list[tuple[float, float, bool]]) -> list[dict]:
+    if not beats:
+        return []
+    out, end_t, start = [], beats[-1][0], 0
+    w_end = DFA_WINDOW_S
+    while w_end <= end_t + 1e-9:
+        w0 = w_end - DFA_WINDOW_S
+        while start < len(beats) and beats[start][0] <= w0:
+            start += 1
+        win = []
+        j = start
+        while j < len(beats) and beats[j][0] <= w_end:
+            win.append(beats[j])
+            j += 1
+        good = [v for _, v, ok in win if ok]
+        art = (1 - len(good) / len(win)) * 100 if win else 100.0
+        a1 = _dfa_alpha1(good) if art <= DFA_MAX_ARTIFACT_PCT else None
+        out.append({"t_min": round(w_end / 60, 2),
+                    "hr": round(60000 / (sum(good) / len(good))) if good else None,
+                    "alpha1": round(a1, 3) if a1 is not None else None,
+                    "artifacts_pct": round(art, 1)})
+        w_end += DFA_STEP_S
+    return out
+
+
+def _hr_at_alpha(pts: list[tuple[float, float]], target: float) -> Optional[dict]:
+    """FC donde la recta α1 ~ FC cruza target, solo si los datos llegan a ese valor."""
+    if len(pts) < 10:
+        return None
+    hrs = [h for h, _ in pts]
+    a1s = [a for _, a in pts]
+    if max(hrs) - min(hrs) < 15 or not (min(a1s) <= target <= max(a1s)):
+        return None
+    n = len(pts)
+    mh, ma = sum(hrs) / n, sum(a1s) / n
+    shh = sum((h - mh) ** 2 for h in hrs)
+    saa = sum((a - ma) ** 2 for a in a1s)
+    sha = sum((h - mh) * (a - ma) for h, a in pts)
+    if shh <= 0 or saa <= 0:
+        return None
+    slope, r = sha / shh, sha / math.sqrt(shh * saa)
+    if r > -0.5 or slope >= 0:
+        return None
+    hr = mh + (target - ma) / slope
+    if not (min(hrs) - 3 <= hr <= max(hrs) + 3):
+        return None
+    return {"hr": round(hr), "r": round(r, 2), "windows": n}
+
+
+def _dfa_summary(windows: list[dict]) -> dict:
+    used = [w for w in windows if w["alpha1"] is not None and w["hr"]]
+    out: dict = {"windows_total": len(windows), "windows_used": len(used)}
+    if not used:
+        return out
+    a = [w["alpha1"] for w in used]
+    step = DFA_STEP_S / 60
+    out["time_min"] = {"alpha1_above_0_75": round(sum(x > DFA_HRVT1 for x in a) * step, 1),
+                       "alpha1_0_5_to_0_75": round(sum(DFA_HRVT2 <= x <= DFA_HRVT1
+                                                       for x in a) * step, 1),
+                       "alpha1_below_0_5": round(sum(x < DFA_HRVT2 for x in a) * step, 1)}
+    third = max(1, len(used) // 3)
+    first, last = used[:third], used[-third:]
+    out["first_vs_last_third"] = {
+        "alpha1_first": round(sum(w["alpha1"] for w in first) / len(first), 2),
+        "alpha1_last": round(sum(w["alpha1"] for w in last) / len(last), 2),
+        "hr_first": round(sum(w["hr"] for w in first) / len(first)),
+        "hr_last": round(sum(w["hr"] for w in last) / len(last))}
+    pts = [(w["hr"], w["alpha1"]) for w in used if 0.2 <= w["alpha1"] <= 1.6]
+    t1, t2 = _hr_at_alpha(pts, DFA_HRVT1), _hr_at_alpha(pts, DFA_HRVT2)
+    out["thresholds"] = {
+        "hrvt1_hr_at_alpha1_0_75": t1, "hrvt2_hr_at_alpha1_0_5": t2,
+        "note": None if (t1 or t2) else
+        ("Sin umbral: la sesión no recorrió suficiente rango de FC (15 lpm o más) con α1 "
+         "cruzando 0,75 o 0,5. Para estimarlo hace falta una rampa o una carrera de "
+         "intensidad progresiva.")}
+    return out
+
+
+@mcp.tool(name="garmin_hrv_dfa",
+          annotations={"title": "DFA α1 de la VFC en una sesión", "readOnlyHint": True,
+                       "destructiveHint": False, "idempotentHint": True,
+                       "openWorldHint": True})
+def garmin_hrv_dfa(activity_id: str, include_series: bool = False) -> dict:
+    """DFA α1 de la VFC durante una sesión, desde los latidos (intervalos RR) del archivo
+    FIT. Requiere "Registrar VFC" activo en el reloj (Sistema → Registro de datos) y banda
+    de pecho: la muñeca no sirve. Devuelve el % de artefactos, minutos con α1 > 0,75,
+    entre 0,5 y 0,75 y < 0,5, α1 y FC del primer frente al último tercio (durabilidad) y,
+    si la sesión recorrió rango de intensidad (rampa o progresivo), la FC donde α1 cruza
+    0,75 (≈ primer umbral) y 0,5 (≈ segundo umbral). include_series añade α1 y FC por
+    minuto. Solo lectura.
+
+    Las extrasístoles y la mala señal bajan α1 de forma artificial: por eso se quitan los
+    artefactos y no se usa una ventana con más de 5 %.
+    """
+    aid = str(activity_id)
+    try:
+        import io
+        import zipfile
+        raw = _call("download_activity", aid, Garmin.ActivityDownloadFormat.ORIGINAL)
+        if not raw:
+            return {"activity_id": aid, "error": "Garmin no devolvió el archivo de la actividad."}
+        fit = raw
+        if raw[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                name = next((n for n in z.namelist() if n.lower().endswith(".fit")), None)
+                if not name:
+                    return {"activity_id": aid, "error": "El archivo original no trae un FIT."}
+                fit = z.read(name)
+        rr = _fit_rr_ms(fit)
+        if len(rr) < 200:
+            return {"activity_id": aid, "beats": len(rr),
+                    "error": "La actividad no tiene latidos (intervalos RR) guardados.",
+                    "how_to": ("Activa en el reloj Sistema → Registro de datos → Registrar "
+                               "VFC y usa la banda de pecho (HRM-Pro Plus). La muñeca no "
+                               "sirve para esto.")}
+        beats = _clean_rr(rr)
+        arts = sum(not ok for _, _, ok in beats)
+        windows = _dfa_windows(beats)
+        out = {"activity_id": aid, "beats": len(rr),
+               "duration_min": round(beats[-1][0] / 60, 1),
+               "artifacts_pct": round(arts / len(beats) * 100, 1),
+               **_dfa_summary(windows)}
+        if out["artifacts_pct"] > DFA_MAX_ARTIFACT_PCT:
+            out["quality_note"] = ("Más de 5 % de artefactos en la sesión: revisa la banda "
+                                   "(humedécela, ajústala) o conéctala por otro canal.")
+        if include_series:
+            per_min, seen = [], set()
+            for w in windows:
+                m = int(w["t_min"])
+                if m not in seen and w["alpha1"] is not None:
+                    seen.add(m)
+                    per_min.append({"min": m, "hr": w["hr"], "alpha1": w["alpha1"]})
+            out["series_per_min"] = per_min
+        out["note"] = ("α1 ≈ 1 en suave y baja con la intensidad; 0,75 ≈ primer umbral "
+                       "(Rogers 2021, Front Physiol) y 0,5 ≈ segundo umbral (Rogers 2021, J "
+                       "Funct Morphol Kinesiol). Un rodaje constante no da umbral. Indicador "
+                       "de entrenamiento, no un dispositivo médico.")
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# --------------------------------------------------------------------------- #
 # Herramientas — temperatura de la piel y ciclo menstrual (LECTURA)
 # --------------------------------------------------------------------------- #
 # Temperatura de la piel: Garmin la mide durante el sueño solo en dispositivos con sensor

@@ -60,6 +60,8 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   only if the user asks (`garmin_set_hr_zones`).
 - Workout names: 30 characters or fewer. Strength: find exact names with
   `garmin_search_exercises`; unilateral exercises need one step per side.
+- DFA α1: `garmin_hrv_dfa` (needs a chest strap and "Log HRV" on the watch). A threshold (HR at
+  α1 0.75 / 0.5) only comes from a ramp or progressive run; report the artifact % with it.
 - Power curve: `garmin_power_curve` (best running power 1-60 min and critical power). The bests
   come from training, not maximal tests: a duration never run all-out stays low, and so does CP.
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
