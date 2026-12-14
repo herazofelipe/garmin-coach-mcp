@@ -386,10 +386,11 @@ def _cause_text(exc: BaseException) -> str:
 # Desde oct 2026 Garmin da a cada usuario una clave de API para leer sus propios datos
 # (Garmin Connect → Configuración → Personal API Key). La clave se crea una vez a mano
 # (hay que aceptar los términos); con ella el servidor pide solo un token que dura 24 h
-# y lo renueva antes de que venza. Usa las mismas rutas que la web de Garmin Connect, así
-# que las respuestas llegan con el mismo formato: las lecturas de la lista de abajo van por
-# la API oficial y, si fallan, por la sesión de siempre. Escrituras y todo lo demás siguen
-# con la sesión de siempre. Rutas y token tomados del cliente oficial de Garmin
+# y lo renueva antes de que venza. Es un RESPALDO: la sesión de siempre (usuario y
+# contraseña) responde todo primero; si falla en una lectura de la lista de abajo (token
+# vencido, 401/429, inicio de sesión en pausa), responde la API oficial, que usa las mismas
+# rutas que la web de Garmin Connect y devuelve el mismo formato. Escrituras y todo lo
+# demás siempre con la sesión. Rutas y token tomados del cliente oficial de Garmin
 # (github.com/garmin/connect-personal-api-python, Apache-2.0).
 GARMIN_PERSONAL_API_KEY = os.environ.get("GARMIN_PERSONAL_API_KEY")
 _PAPI_BASE = os.environ.get("GARMIN_PERSONAL_API_BASE_URL",
@@ -416,7 +417,8 @@ _PAPI_ROUTES = tuple(re.compile(p) for p in (
 ))
 _papi_lock = threading.Lock()
 _papi_token: dict[str, Any] = {"value": None, "exp": 0.0, "at": None}
-_papi_stats: dict[str, Any] = {"official": 0, "fallback": 0, "last_error": None}
+_papi_stats: dict[str, Any] = {"official": 0, "official_errors": 0,
+                               "last_session_error": None, "last_official_error": None}
 
 
 def _papi_routable(path: str) -> bool:
@@ -474,9 +476,11 @@ def _papi_get(path: str, params: Any = None, raw: bool = False) -> Any:
 
 
 class _RoutedClient:
-    """Envuelve el cliente HTTP de garminconnect: las lecturas permitidas van a la API
-    oficial y, si fallan, a la sesión de siempre. inner=None: no hay sesión (el inicio
-    de sesión falló o está en pausa) y solo responden las lecturas oficiales."""
+    """Envuelve el cliente HTTP de garminconnect. La sesión de siempre (usuario y
+    contraseña) responde todo primero; la API oficial es solo un respaldo: si la sesión
+    falla en una lectura que la API oficial cubre, responde ella. inner=None: no hay
+    sesión (el inicio de sesión falló o está en pausa) y solo responden las lecturas
+    oficiales."""
 
     def __init__(self, inner: Any):
         self._inner = inner
@@ -487,33 +491,41 @@ class _RoutedClient:
                 "Sin sesión de Garmin y esta consulta no la cubre la API oficial.")
         return getattr(self._inner, name)
 
-    def _official(self, path: str, params: Any, raw: bool) -> tuple[bool, Any]:
-        if not _papi_routable(path):
-            return False, None
+    def _read(self, attr: str, path: str, kw: dict, raw: bool) -> Any:
+        if self._inner is not None:
+            try:
+                return getattr(self._inner, attr)(path, **kw)
+            except Exception as e:  # noqa: BLE001
+                if not _papi_routable(path):
+                    raise
+                _papi_stats["last_session_error"] = _scrub(e)[:160]
+                session_error = e
+        else:
+            if not _papi_routable(path):
+                return self.__getattr__(attr)(path, **kw)
+            session_error = None
         try:
-            out = _papi_get(path, params, raw)
-            _papi_stats["official"] += 1
-            return True, out
+            out = _papi_get(path, kw.get("params"), raw)
         except Exception as e:  # noqa: BLE001
-            _papi_stats["fallback"] += 1
-            _papi_stats["last_error"] = _scrub(e)[:160]
-            logging.getLogger("garmin_mcp").warning("API oficial falló (%s); uso la sesión.",
-                                                    _papi_stats["last_error"])
-            return False, None
+            _papi_stats["official_errors"] += 1
+            _papi_stats["last_official_error"] = _scrub(e)[:160]
+            if session_error is not None:
+                raise session_error
+            raise
+        _papi_stats["official"] += 1
+        logging.getLogger("garmin_mcp").warning(
+            "La sesión no respondió; respondió la API oficial (%s).", path.split("/")[1])
+        return out
 
     def connectapi(self, path: str, **kw: Any) -> Any:
-        ok, out = self._official(path, kw.get("params"), raw=False)
-        return out if ok else self.__getattr__("connectapi")(path, **kw)
+        return self._read("connectapi", path, kw, raw=False)
 
     def download(self, path: str, **kw: Any) -> Any:
-        ok, out = self._official(path, kw.get("params"), raw=True)
-        return out if ok else self.__getattr__("download")(path, **kw)
+        return self._read("download", path, kw, raw=True)
 
     def request(self, method: str, domain: str, path: str, **kw: Any) -> Any:
-        if str(method).upper() == "GET":
-            ok, out = self._official(path, kw.get("params"), raw=False)
-            if ok:
-                return _JsonResponse(out)
+        if str(method).upper() == "GET" and self._inner is None and _papi_routable(path):
+            return _JsonResponse(_papi_get(path, kw.get("params")))
         return self.__getattr__("request")(method, domain, path, **kw)
 
 
@@ -1253,7 +1265,8 @@ def _session_weather(full: Any, typed: list, garmin_weather: Any) -> dict:
 )
 def garmin_account_info() -> dict:
     """Verifica que la autenticación con Garmin funciona y devuelve el nombre de la cuenta,
-    y si la API personal oficial está activa (token, lecturas servidas por ella y respaldos).
+    y si la API personal oficial (respaldo de la sesión) está activa: token y cuántas
+    lecturas cubrió porque la sesión falló.
 
     Returns:
         dict: {"full_name": str, "official_api": {...}} o {"error": str, "detail": str}.
@@ -1267,9 +1280,12 @@ def garmin_account_info() -> dict:
                            _papi_token["exp"], timezone.utc).isoformat(timespec="minutes"))
         except Exception as e:  # noqa: BLE001
             api.update(token_ok=False, error=_scrub(e)[:160])
-        api.update(reads_official=_papi_stats["official"],
-                   reads_fallback=_papi_stats["fallback"],
-                   last_fallback_error=_papi_stats["last_error"])
+        api.update(role="respaldo: la sesión responde primero; la API oficial solo si la "
+                        "sesión falla en una lectura que ella cubre",
+                   reads_covered_by_official=_papi_stats["official"],
+                   official_errors=_papi_stats["official_errors"],
+                   last_session_error=_papi_stats["last_session_error"],
+                   last_official_error=_papi_stats["last_official_error"])
     else:
         api["note"] = ("Sin GARMIN_PERSONAL_API_KEY: todas las lecturas usan la sesión de "
                        "Garmin Connect.")

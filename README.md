@@ -123,16 +123,16 @@ with the tools; any folder you add under `skills/` with a valid `SKILL.md` is pu
 Tool descriptions are in Spanish; Claude answers in your language anyway. What each
 calculation is based on is in [REFERENCES.md](REFERENCES.md).
 
-### Garmin's official Personal API (optional)
+### Garmin's official Personal API (optional backup)
 
 Garmin lets each user create a Personal API key for their own data (Garmin Connect →
 Settings → Personal API Key; you accept Garmin's terms once). Add it as
-`GARMIN_PERSONAL_API_KEY` and the reads that API covers (HRV, activities and FIT files, Body
-Battery, VO2 max, steps, stress, HR zones) go through it: the server requests the 24-hour
-token itself and renews it before it expires. If an official read fails, or a request is not
-in that API, the usual session answers; if signing in fails, those reads keep working.
+`GARMIN_PERSONAL_API_KEY` and the server requests the 24-hour token itself and renews it
+before it expires. The usual session (email and password) still answers everything first;
+the official API steps in only when the session fails on a read it covers (HRV, activities
+and FIT files, Body Battery, VO2 max, steps, stress, HR zones) or while signing in is paused.
 Writes always use the session. `garmin_account_info` shows whether it is active and how many
-reads it served. If the key leaks, it exposes read-only health data, not your account.
+reads it covered. If the key leaks, it exposes read-only health data, not your account.
 
 ## Updating
 

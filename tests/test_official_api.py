@@ -1,5 +1,5 @@
-"""Hybrid reads: Garmin's official Personal API for the allowed paths, the usual session
-for everything else and as a fallback. Garmin is never contacted."""
+"""The usual session answers everything first; Garmin's official Personal API is only a
+backup for the reads it covers when the session fails. Garmin is never contacted."""
 import pytest
 
 
@@ -24,7 +24,7 @@ class Inner:
 def papi(m, monkeypatch):
     monkeypatch.setattr(m, "GARMIN_PERSONAL_API_KEY", "k" * 40)
     monkeypatch.setitem(m._papi_stats, "official", 0)
-    monkeypatch.setitem(m._papi_stats, "fallback", 0)
+    monkeypatch.setitem(m._papi_stats, "official_errors", 0)
     seen = []
 
     def fake_get(path, params=None, raw=False):
@@ -34,30 +34,49 @@ def papi(m, monkeypatch):
     return seen
 
 
-def test_only_allowed_reads_go_to_the_official_api(m, papi):
+class Failing(Inner):
+    def connectapi(self, path, **kw):
+        self.calls.append(("connectapi", path))
+        raise m_auth_error("401 Unauthorized token=" + "x" * 40)
+
+    def download(self, path, **kw):
+        raise m_auth_error("429 Too Many Requests")
+
+
+def m_auth_error(msg):
+    import garmin_mcp_server as srv
+    return srv.GarminConnectAuthenticationError(msg)
+
+
+def test_the_session_answers_first_even_for_covered_reads(m, papi):
     inner = Inner()
     c = m._RoutedClient(inner)
-    assert c.connectapi("/hrv-service/hrv/2026-12-11")["from"] == "official"
-    assert c.connectapi("/activitylist-service/activities/search/activities",
-                        params={"start": 0, "limit": 5})["from"] == "official"
-    assert c.download("/download-service/files/activity/123") == b"official-bytes"
-    # a path with a display name, or a sub-resource the official API lacks: the session
-    assert c.connectapi("/wellness-service/wellness/dailySleepData/someone")["from"] == "session"
-    assert c.connectapi("/activity-service/activity/123/splits")["from"] == "session"
-    # writes always use the session
-    assert c.put("connectapi", "/activity-service/activity/123") == "written"
-    assert m._papi_stats["official"] == 3
-    assert ("put", "/activity-service/activity/123") in inner.calls
-
-
-def test_a_failing_official_read_falls_back_to_the_session(m, papi, monkeypatch):
-    def boom(*a, **kw):
-        raise RuntimeError("503 Service Unavailable token=" + "x" * 40)
-    monkeypatch.setattr(m, "_papi_get", boom)
-    c = m._RoutedClient(Inner())
     assert c.connectapi("/hrv-service/hrv/2026-12-11")["from"] == "session"
-    assert m._papi_stats["fallback"] == 1
-    assert "x" * 40 not in m._papi_stats["last_error"]       # no secrets in the status
+    assert c.download("/download-service/files/activity/123") == b"session-bytes"
+    assert c.connectapi("/wellness-service/wellness/dailySleepData/someone")["from"] == "session"
+    assert c.put("connectapi", "/activity-service/activity/123") == "written"
+    assert papi == [] and m._papi_stats["official"] == 0
+
+
+def test_the_official_api_covers_a_failing_session_only_for_its_reads(m, papi):
+    c = m._RoutedClient(Failing())
+    assert c.connectapi("/hrv-service/hrv/2026-12-11")["from"] == "official"
+    assert c.download("/download-service/files/activity/123") == b"official-bytes"
+    assert m._papi_stats["official"] == 2
+    assert "x" * 40 not in m._papi_stats["last_session_error"]      # no secrets in the status
+    # a read the official API does not cover: the session's own error
+    with pytest.raises(m.GarminConnectAuthenticationError):
+        c.connectapi("/activity-service/activity/123/splits")
+
+
+def test_when_both_fail_the_session_error_is_raised(m, papi, monkeypatch):
+    def boom(*a, **kw):
+        raise RuntimeError("503")
+    monkeypatch.setattr(m, "_papi_get", boom)
+    c = m._RoutedClient(Failing())
+    with pytest.raises(m.GarminConnectAuthenticationError, match="401"):
+        c.connectapi("/hrv-service/hrv/2026-12-11")
+    assert m._papi_stats["official_errors"] == 1
 
 
 def test_without_a_session_only_official_reads_answer(m, papi):
