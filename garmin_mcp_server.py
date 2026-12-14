@@ -5618,7 +5618,8 @@ def garmin_sleep_performance(days: int = 120, metric: str = "sleep_score") -> di
 # 1965), P = W'/t + CP, ajustado con las mejores marcas de 3 a 20 min.
 POWER_DURATIONS = (60, 180, 300, 600, 1200, 1800, 3600)
 POWER_CP_RANGE = (180, 1200)
-POWER_GAP_S = 15          # un hueco mayor (pausa) corta la serie: ninguna ventana lo cruza
+POWER_GAP_S = 15          # hueco mayor = pausa (semáforo, auto-pausa)
+POWER_BRIDGE_S = 180      # pausa de hasta 3 min: cuenta como 0 W; más larga, corta la serie
 POWER_MAX_W = 2000
 POWER_RECENT_DAYS = 42
 POWER_RUN_TYPES = ("running", "trail_running", "track_running", "street_running",
@@ -5632,17 +5633,32 @@ def _dur_label(s: int) -> str:
 
 def _power_bests(t: list, p: list, durations=POWER_DURATIONS) -> dict:
     """Mejor potencia media (W) por duración en una serie. t en segundos, p en vatios.
-    Cada muestra vale hasta la siguiente; una pausa de más de POWER_GAP_S corta la serie."""
+
+    Cada muestra vale hasta la siguiente, como máximo POWER_GAP_S (o 3 veces el paso
+    típico de la serie, si es mayor: Garmin reduce la serie a ~2000 puntos). Un hueco más
+    largo es una pausa: hasta POWER_BRIDGE_S cuenta como 0 W (un semáforo baja la media
+    de la ventana, nunca la sube); una pausa más larga corta la serie."""
     pts = sorted((float(a), float(b)) for a, b in zip(t, p)
                  if isinstance(a, (int, float)) and isinstance(b, (int, float))
                  and not isinstance(b, bool) and 0 <= b <= POWER_MAX_W)
-    segs, cur = [], []
+    uniq: list[tuple[float, float]] = []
     for a, b in pts:
-        if cur and a - cur[-1][0] > POWER_GAP_S:
-            segs.append(cur)
-            cur = []
-        if not cur or a > cur[-1][0]:
-            cur.append((a, b))
+        if not uniq or a > uniq[-1][0]:
+            uniq.append((a, b))
+    steps = sorted(uniq[k][0] - uniq[k - 1][0] for k in range(1, len(uniq)))
+    step = steps[len(steps) // 2] if steps else 1.0
+    hold = max(POWER_GAP_S, 3 * step)
+    segs: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for a, b in uniq:
+        if cur:
+            gap = a - cur[-1][0]
+            if gap > hold + POWER_BRIDGE_S:
+                segs.append(cur)
+                cur = []
+            elif gap > hold:
+                cur.append((cur[-1][0] + step, 0.0))    # la pausa cuenta como 0 W
+        cur.append((a, b))
     if cur:
         segs.append(cur)
     best: dict[int, float] = {}
@@ -5720,6 +5736,8 @@ def garmin_power_curve(days: int = 90, include_treadmill: bool = False,
 
     Las marcas salen de tus entrenamientos, no de pruebas máximas: una duración que no
     corriste a tope queda baja, y la CP con ella. Compara solo potencia del mismo sensor.
+    Una parada de hasta 3 min (semáforo) cuenta como 0 W dentro de la ventana; una más larga
+    corta el tramo.
     """
     try:
         days = max(14, min(int(days), 365))
