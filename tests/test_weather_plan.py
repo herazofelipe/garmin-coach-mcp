@@ -292,6 +292,18 @@ def test_ceiling_judged_by_time_above(m):
     r = m._check_step(p, b, None, s)
     assert r["result"] == "en el objetivo" and r["hr_time"]["above_pct"] == 8
     assert r["off_bpm"] == 1
+    # Todo el bloque a 139-140 (1-2 lpm sobre el techo): ruido del sensor, en el objetivo.
+    b, s = _hr_block([139, 140] * 600)
+    r = m._check_step(p, b, None, s)
+    assert r["result"] == "en el objetivo" and r["hr_time"]["above_pct"] == 0
+    # En el calentamiento la FC sube a propósito: se juzga por la media, no por el tiempo.
+    st = {"stepType": {"stepTypeKey": "warmup"}, "endCondition": {"conditionTypeKey": "time"},
+          "endConditionValue": 600, "targetType": {"workoutTargetTypeKey": "heart.rate.zone"},
+          "targetValueOne": 60, "targetValueTwo": 135}
+    b, s = _hr_block([120] * 100 + [140] * 100)
+    r = m._check_step(m._planned_step(st), b, None, s)
+    assert r["result"] == "en el objetivo" and "judged_by" not in r
+    assert r["hr_time"]["above_pct"] == 50
 
 
 def test_ceiling_time_ignores_pauses_and_falls_back_to_mean(m):
