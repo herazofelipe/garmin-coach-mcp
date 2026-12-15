@@ -20,7 +20,8 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 - `garmin_get_activity_analysis` also returns `stats` (everything Garmin Connect shows under
   Statistics) and, per lap and block, cadence, stride, ground contact time and its left/right
   balance, vertical oscillation and ratio. Read them on the active blocks: they change with
-  pace. Balance: 50/50 is ideal; beyond about 50.7 % on one side is a mild asymmetry.
+  pace. Balance: 50/50 is ideal; up to 50.7 % on one side is typical, up to 52.2 % a mild
+  asymmetry and beyond that a marked one (Garmin's scale).
 - `garmin_get_activity_dynamics` also returns Garmin's performance condition: the first value
   (after 6-20 min) is how the runner arrived that day; the change to the end shows how well
   form held. It is a Garmin estimate tied to VO2max: compare only similar sessions.
@@ -75,7 +76,8 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
 - Wind and weather by km: `garmin_run_weather` (head or tail wind, crosswind, temperature and
   dew point per km of a GPS run). Explains a slow km; never corrects paces.
 - Plan vs. actual: `garmin_plan_vs_actual` (scheduled workout step by step against the
-  watch's blocks: on target, faster, slower or HR out). No blocks: only totals compare.
+  watch's blocks: on target, faster, slower or HR out, with 2 bpm of HR tolerance; "length"
+  flags a step 20 % longer or shorter than planned). No blocks: only totals compare.
 - Maps: `garmin_map_tiles` (tiles, max square, max cluster), `garmin_route_map` (one run
   coloured by HR zone or pace, or all runs overlaid), `garmin_poster` (a year of run shapes).
   One run's route and the tiles image sit on the OpenStreetMap street map; no coordinates;

@@ -248,8 +248,12 @@ def _lt_backend(fake_garmin, used=157, now_hr=161):
 
 
 def m_date_today():
+    """The server's own "today" (UTC plus LOCAL_TZ_OFFSET_HOURS), not the machine's clock:
+    between the offset and midnight they are different days."""
     from datetime import date
-    return date.today()
+
+    import garmin_mcp_server
+    return date.fromisoformat(garmin_mcp_server._today())
 
 
 def test_threshold_trend_reports_change_and_lagging_zones(m, fake_garmin):
