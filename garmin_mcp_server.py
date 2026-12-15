@@ -6776,6 +6776,57 @@ def garmin_run_weather(activity_id: str) -> dict:
 # (splits tipados INTERVAL_*), en orden. Las repeticiones se despliegan.
 HR_TOLERANCE_BPM = 2        # la FC media de un bloque a 1-2 lpm del límite cuenta en el objetivo
 LONGER_PCT, SHORTER_PCT = 120, 80   # duración o distancia hecha frente a la planeada
+# Techo de FC (paso solo con límite superior, típico de un Z2 o un largo): se juzga por el
+# tiempo por encima del techo, no por la media, que puede quedar bajo el techo aunque haya
+# muchos minutos por encima. Hasta un 10 % del bloque sobre el techo (cuestas, deriva al
+# final) sigue en el objetivo: regla práctica de entrenador, no un umbral validado.
+HR_CEILING_MAX_PCT = 10
+HR_SAMPLE_MAX_GAP_S = 30    # un salto mayor entre muestras es una pausa: no cuenta
+
+
+def _hr_samples(details: dict) -> list[tuple[float, float]]:
+    """(hora epoch, FC) de get_activity_details, en orden, solo muestras con ambas."""
+    try:
+        hr, _, _, _, t_abs, _ = _extract_series(details or {})
+    except Exception:  # noqa: BLE001
+        return []
+    if not hr or not t_abs:
+        return []
+    pts = [(float(t), float(h)) for t, h in zip(t_abs, hr)
+           if isinstance(t, (int, float)) and isinstance(h, (int, float)) and h > 0]
+    pts.sort()
+    return pts
+
+
+def _hr_time(samples: list, start: Optional[float], end: Optional[float],
+             lo: Optional[float], hi: Optional[float]) -> Optional[dict]:
+    """Minutos y % del bloque (con el reloj corriendo) por encima de hi y por debajo de lo.
+
+    Cada muestra pesa el tiempo hasta la siguiente; los saltos de más de 30 s (pausas) no
+    cuentan."""
+    if not samples or start is None or end is None or end <= start:
+        return None
+    win = [(t, h) for t, h in samples if start <= t <= end]
+    if len(win) < 10:
+        return None
+    total = above = below = 0.0
+    for (t, h), (t2, _) in zip(win, win[1:]):
+        dt = t2 - t
+        if dt <= 0 or dt > HR_SAMPLE_MAX_GAP_S:
+            continue
+        total += dt
+        if hi and h > hi:
+            above += dt
+        if lo and h < lo:
+            below += dt
+    if total < 60:
+        return None
+    out = {"minutes": round(total / 60, 1)}
+    if hi:
+        out.update(above_min=round(above / 60, 1), above_pct=round(above / total * 100))
+    if lo:
+        out.update(below_min=round(below / 60, 1), below_pct=round(below / total * 100))
+    return out
 
 _STEP_TO_BLOCK = {"warmup": "INTERVAL_WARMUP", "interval": "INTERVAL_ACTIVE",
                   "active": "INTERVAL_ACTIVE", "recovery": "INTERVAL_RECOVERY",
@@ -6817,7 +6868,8 @@ def _planned_step(st: dict) -> dict:
     return p
 
 
-def _check_step(p: dict, b: dict, floors: Optional[list]) -> dict:
+def _check_step(p: dict, b: dict, floors: Optional[list],
+                samples: Optional[list] = None) -> dict:
     dist, dur = b.get("distance") or 0, b.get("duration") or 0
     speed = dist / dur if dist and dur else None
     hr = b.get("averageHR")
@@ -6845,7 +6897,22 @@ def _check_step(p: dict, b: dict, floors: Optional[list]) -> dict:
                 z = int(t["zone"])
                 lo = floors[z - 1] if 0 < z <= len(floors) else None
                 hi = floors[z] - 1 if z < len(floors) else None
-            if lo and hr < lo - HR_TOLERANCE_BPM:
+            ht = _hr_time(samples or [], _gmt_s(b.get("startTimeGMT")),
+                          _gmt_s(b.get("endTimeGMT")), lo, hi)
+            if ht:
+                r["hr_time"] = ht
+            ceiling = t["type"] == "hr" and hi and not lo
+            if ceiling and ht and "above_pct" in ht:
+                # Techo: manda el tiempo por encima, no la media.
+                if ht["above_pct"] > HR_CEILING_MAX_PCT:
+                    r["result"] = "FC por encima"
+                    r["off_bpm"] = round(hr - hi)
+                else:
+                    r["result"] = "en el objetivo"
+                    if hr > hi:
+                        r["off_bpm"] = round(hr - hi)
+                r["judged_by"] = "tiempo sobre el techo"
+            elif lo and hr < lo - HR_TOLERANCE_BPM:
                 r["result"] = "FC por debajo"
                 r["off_bpm"] = round(hr - lo)
             elif hi and hr > hi + HR_TOLERANCE_BPM:
@@ -6875,8 +6942,10 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
     """Compara el entrenamiento agendado en tu calendario de Garmin con lo que corriste ese
     día: paso a paso (calentamiento, series, recuperaciones, vuelta a la calma), lo planeado
     (minutos o km y objetivo de ritmo o FC) frente a lo hecho (bloque que grabó el reloj al
-    seguir el entrenamiento), con "en el objetivo", "más rápido", "más lento" o FC fuera (con
-    2 lpm de tolerancia), "más largo" o "más corto" si la duración se aparta más de un 20 %, y
+    seguir el entrenamiento), con "en el objetivo", "más rápido", "más lento" o FC fuera (FC
+    media con 2 lpm de tolerancia; un paso con solo techo de FC se juzga por el tiempo por
+    encima del techo, hasta un 10 % en el objetivo, con hr_time: minutos y % sobre el techo o
+    bajo el piso), "más largo" o "más corto" si la duración se aparta más de un 20 %, y
     un resumen con el % de pasos de trabajo en el objetivo. date (ISO, por defecto hoy) o
     activity_id. Si corriste sin seguir el entrenamiento en el reloj no hay bloques: compara
     solo el total. Solo lectura."""
@@ -6933,6 +7002,13 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
             typed = []
         blocks = [b for b in typed if str(b.get("type") or "").startswith("INTERVAL_")]
         floors = _hr_zone_floors()
+        samples: list = []
+        if blocks and any((p.get("target") or {}).get("type") in ("hr", "hr_zone")
+                          for p in plan):
+            try:
+                samples = _hr_samples(_call("get_activity_details", aid, 2000, 0) or {})
+            except Exception:  # noqa: BLE001
+                samples = []
         plan_min = sum(p["minutes"] or 0 for p in plan)
         plan_km = sum(p["km"] or 0 for p in plan)
         out["totals"] = {"planned_minutes": round(plan_min, 1) if plan_min else None,
@@ -6956,7 +7032,7 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
                                          and v is not None},
                              "done": None, "result": "no hecho"})
                 continue
-            r = _check_step(p, blocks[j], floors)
+            r = _check_step(p, blocks[j], floors, samples)
             rows.append({"step": len(rows) + 1, "kind": p["kind"], **r})
             i = j + 1
         work = [r for r in rows if r["kind"] == "interval" and r.get("target")]
@@ -6968,13 +7044,19 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
             "faster": sum(1 for r in work if r["result"] == "más rápido"),
             "slower": sum(1 for r in work if r["result"] == "más lento"),
             "hr_out": sum(1 for r in work if r["result"].startswith("FC")),
+            "minutes_above_ceiling": round(sum((r.get("hr_time") or {}).get("above_min", 0)
+                                               for r in work
+                                               if r.get("judged_by")), 1) or None,
             "longer": sum(1 for r in rows if r.get("length") == "más largo"),
             "shorter": sum(1 for r in rows if r.get("length") == "más corto"),
             "steps_not_done": sum(1 for r in rows if r["result"] == "no hecho"),
             "extra_blocks": max(0, len(blocks) - (i if rows else 0))}
         out["note"] = ("Cada paso se compara con el bloque que grabó el reloj (ritmo o FC media "
                        "del bloque). La FC media a 2 lpm o menos del límite cuenta en el "
-                       "objetivo (within_tolerance). length marca un paso más largo (>120 %) o "
+                       "objetivo (within_tolerance). Un paso con solo techo de FC se juzga por "
+                       "el tiempo por encima del techo (hr_time): hasta un 10 % del bloque "
+                       "sigue en el objetivo; es una regla práctica, no un umbral validado. "
+                       "length marca un paso más largo (>120 %) o "
                        "más corto (<80 %) que lo planeado. Una serie apenas fuera del rango por "
                        "cuestas, viento o calor no es un fallo: léelo con garmin_run_weather.")
         return out

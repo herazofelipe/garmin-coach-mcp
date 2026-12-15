@@ -248,3 +248,72 @@ def test_plan_hr_tolerance_and_length(m):
     assert r["duration_pct"] == 146 and r["length"] == "más largo"
     r = m._check_step(p, {"duration": 600, "distance": 2000, "averageHR": 137}, None)
     assert r["length"] == "más corto"
+
+
+def _ceiling_step(m, secs=3600, ceiling=138):
+    st = {"stepType": {"stepTypeKey": "interval"}, "endCondition": {"conditionTypeKey": "time"},
+          "endConditionValue": secs, "targetType": {"workoutTargetTypeKey": "heart.rate.zone"},
+          "targetValueOne": 60, "targetValueTwo": ceiling}
+    return m._planned_step(st)
+
+
+def _hr_block(hrs, step_s=3, start="2026-12-13T14:05:00.0", pause_at=None, pause_s=0):
+    t0 = m_gmt(start)
+    samples, t = [], t0
+    for i, h in enumerate(hrs):
+        samples.append((t, float(h)))
+        t += step_s + (pause_s if pause_at is not None and i == pause_at else 0)
+    end = samples[-1][0]
+    import datetime as _dt
+    iso = lambda e: _dt.datetime.fromtimestamp(e, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.0")
+    avg = sum(hrs) / len(hrs)
+    block = {"duration": len(hrs) * step_s, "distance": 9750, "averageHR": avg,
+             "startTimeGMT": start, "endTimeGMT": iso(end)}
+    return block, samples
+
+
+def m_gmt(s):
+    import datetime as _dt
+    return _dt.datetime.fromisoformat(s.split(".")[0]).replace(tzinfo=_dt.timezone.utc).timestamp()
+
+
+def test_ceiling_judged_by_time_above(m):
+    p = _ceiling_step(m)
+    # Media 136 (bajo el techo de 138) pero 30 % del tiempo en 141: por encima.
+    hrs = [134.7] * 840 + [141] * 360
+    b, s = _hr_block(hrs)
+    r = m._check_step(p, b, None, s)
+    assert round(b["averageHR"]) == 137
+    assert r["result"] == "FC por encima" and r["judged_by"] == "tiempo sobre el techo"
+    assert r["hr_time"]["above_pct"] == 30
+    # Media 139 (1 lpm sobre el techo) con solo 8 % del tiempo arriba: en el objetivo.
+    hrs = [137] * 1100 + [162] * 100
+    b, s = _hr_block(hrs)
+    r = m._check_step(p, b, None, s)
+    assert r["result"] == "en el objetivo" and r["hr_time"]["above_pct"] == 8
+    assert r["off_bpm"] == 1
+
+
+def test_ceiling_time_ignores_pauses_and_falls_back_to_mean(m):
+    p = _ceiling_step(m)
+    # 5 min de pausa con FC alta justo antes de reanudar: la pausa no suma tiempo.
+    hrs = [130] * 1000 + [150] * 200
+    b, s = _hr_block(hrs, pause_at=999, pause_s=300)
+    r = m._check_step(p, b, None, s)
+    assert r["hr_time"]["minutes"] == pytest.approx(60, abs=0.2)
+    assert r["hr_time"]["above_pct"] == 17 and r["result"] == "FC por encima"
+    # Sin serie: vuelve a la media con 2 lpm de tolerancia.
+    r = m._check_step(p, {"duration": 3600, "distance": 9750, "averageHR": 139}, None, None)
+    assert r["result"] == "en el objetivo" and r["within_tolerance"] and "hr_time" not in r
+
+
+def test_hr_range_reports_time_but_keeps_mean_rule(m):
+    st = {"stepType": {"stepTypeKey": "interval"}, "endCondition": {"conditionTypeKey": "time"},
+          "endConditionValue": 600, "targetType": {"workoutTargetTypeKey": "heart.rate.zone"},
+          "targetValueOne": 150, "targetValueTwo": 160}
+    p = m._planned_step(st)
+    hrs = [140] * 60 + [155] * 140             # la FC tarda en subir al empezar la serie
+    b, s = _hr_block(hrs)
+    r = m._check_step(p, b, None, s)
+    assert r["result"] == "en el objetivo" and r["hr_time"]["below_pct"] == 30
+    assert "judged_by" not in r
