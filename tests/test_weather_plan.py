@@ -189,3 +189,62 @@ def test_hr_floor_of_60_is_a_ceiling(m):
     assert p["target"] == {"type": "hr", "low": None, "high": 185}
     r = m._check_step(p, {"duration": 180, "distance": 700, "averageHR": 190}, None)
     assert r["result"] == "FC por encima" and r["target"] == {"type": "hr", "high": 185}
+
+
+def _paused_run(with_garmin_fields=True, n=351, pause_at=150, pause_s=300):
+    """3.43 km by Garmin (9.8 m per sample; GPS measures 10 m), one sample every 3 s and a
+    5-min pause in km 2: wall-clock time jumps, timer time does not."""
+    rows = []
+    for i in range(n):
+        ts = T0 + i * 3 + (pause_s if i > pause_at else 0)
+        met = [4.60 + i * 10 / 111_195, -74.05, ts * 1000, 3.27, 140]
+        if with_garmin_fields:
+            met += [i * 9.8, i * 3.0]
+        rows.append({"metrics": met})
+    descs = [{"key": "directLatitude", "metricsIndex": 0},
+             {"key": "directLongitude", "metricsIndex": 1},
+             {"key": "directTimestamp", "metricsIndex": 2},
+             {"key": "directSpeed", "metricsIndex": 3},
+             {"key": "directHeartRate", "metricsIndex": 4}]
+    if with_garmin_fields:
+        descs += [{"key": "sumDistance", "metricsIndex": 5},
+                  {"key": "sumDuration", "metricsIndex": 6}]
+    return {"metricDescriptors": descs, "activityDetailMetrics": rows}
+
+
+@pytest.mark.parametrize("garmin_fields", [True, False])
+def test_run_weather_pace_ignores_pauses_and_uses_garmin_distance(m, fake_garmin, monkeypatch,
+                                                                  garmin_fields):
+    # Pauses used to count in the pace and km were cut by GPS distance (longer than Garmin's),
+    # so a fast finish came out 30-40 s/km slower than the watch's splits.
+    monkeypatch.setattr(m, "_om_get", lambda url, p: _om(wind_from=0, speed=20))
+    fake_garmin({"get_activity_details": lambda aid, *a: _paused_run(garmin_fields),
+                 "get_activity": {"summaryDTO": {"distance": 3430.0}}})
+    out = m.garmin_run_weather("123")
+    kms = out["kms"]
+    assert [r["km"] for r in kms] == [1, 2, 3, 4]
+    assert sum(r["meters"] for r in kms) == pytest.approx(3430, abs=2)
+    for r in kms[:3]:                                   # 1000 m / 9.8 m × 3 s = 306 s
+        assert r["pace_min_km"] == "5:06" and r["partial"] is False
+    assert kms[3]["partial"] is True and kms[3]["meters"] == pytest.approx(430, abs=15)
+    assert kms[3]["pace_min_km"] == "5:06"
+    assert all(r["headwind_kmh"] == pytest.approx(20, abs=0.5) for r in kms)
+
+
+def test_plan_hr_tolerance_and_length(m):
+    st = {"stepType": {"stepTypeKey": "interval"}, "endCondition": {"conditionTypeKey": "time"},
+          "endConditionValue": 3600, "targetType": {"workoutTargetTypeKey": "heart.rate.zone"},
+          "targetValueOne": 60, "targetValueTwo": 138}
+    p = m._planned_step(st)
+    # 1 bpm over the ceiling: on target, flagged within_tolerance.
+    r = m._check_step(p, {"duration": 3600, "distance": 9750, "averageHR": 139}, None)
+    assert r["result"] == "en el objetivo" and r["within_tolerance"] and r["off_bpm"] == 1
+    assert "length" not in r
+    r = m._check_step(p, {"duration": 3600, "distance": 9750, "averageHR": 141}, None)
+    assert r["result"] == "FC por encima" and r["off_bpm"] == 3
+    st["endConditionValue"] = 1200                            # 20 min planned
+    p = m._planned_step(st)
+    r = m._check_step(p, {"duration": 1746, "distance": 5550, "averageHR": 137}, None)
+    assert r["duration_pct"] == 146 and r["length"] == "más largo"
+    r = m._check_step(p, {"duration": 600, "distance": 2000, "averageHR": 137}, None)
+    assert r["length"] == "más corto"

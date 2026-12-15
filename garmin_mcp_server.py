@@ -6583,20 +6583,59 @@ def _hourly_at(h: dict, key: str, epoch: float) -> Optional[float]:
     return round(a + (b - a) * f, 1)
 
 
-def _km_splits_with_heading(pts: list) -> list[dict]:
-    """Corta la serie (lat, lon, ts, hr, dist) en kilómetros con los tramos de cada uno."""
-    out, cur, cum = [], None, 0.0
+PAUSE_GAP_S = 30.0          # sin el tiempo de reloj de Garmin, un salto mayor es una pausa
+PARTIAL_KM_M = 990          # un km con menos metros es el pedazo final
+
+
+def _km_splits_with_heading(pts: list, total_m: Optional[float] = None) -> list[dict]:
+    """Corta la serie en kilómetros con los tramos (rumbo, metros) de cada uno.
+
+    La distancia de cada tramo sale de la distancia acumulada de Garmin (la misma de los
+    splits del reloj); sin ella, del GPS escalado a total_m. El tiempo de cada km es el del
+    reloj corriendo (sumDuration de Garmin); sin él, el de las marcas de hora sin las pausas.
+    t0 y t1 (hora real) solo sirven para buscar el clima de ese momento."""
+    gaps = sorted(b["ts"] - a["ts"] for a, b in zip(pts, pts[1:])
+                  if a.get("ts") and b.get("ts") and 0 < b["ts"] - a["ts"] <= PAUSE_GAP_S)
+    typical = gaps[len(gaps) // 2] if gaps else 0.0     # la muestra que sigue a una pausa
+    steps = []
     for a, b in zip(pts, pts[1:]):
-        d = _haversine_km(a["lat"], a["lon"], b["lat"], b["lon"]) * 1000
-        if d <= 0 or d > 200:                       # muestra repetida o salto del GPS
-            continue
+        g = _haversine_km(a["lat"], a["lon"], b["lat"], b["lon"]) * 1000
+        if a.get("dist") is not None and b.get("dist") is not None:
+            d = b["dist"] - a["dist"]
+            if d < 0 or d > 400:
+                continue
+        else:
+            if g <= 0 or g > 200:                    # muestra repetida o salto del GPS
+                continue
+            d = g
+        if a.get("tt") is not None and b.get("tt") is not None:
+            dt = max(b["tt"] - a["tt"], 0.0)
+        elif a.get("ts") and b.get("ts"):
+            dt = b["ts"] - a["ts"]
+            dt = typical if dt < 0 or dt > PAUSE_GAP_S else dt
+        else:
+            dt = None
+        steps.append((a, b, g, d, dt))
+    if not steps:
+        return []
+    have_dist = all(a.get("dist") is not None for a, *_ in steps)
+    gps_total = sum(st[3] for st in steps)
+    scale = (total_m / gps_total) if (not have_dist and total_m and gps_total) else 1.0
+    out, cur, cum = [], None, 0.0
+    for a, b, g, d, dt in steps:
+        d *= scale
         k = int(cum // 1000)
         if cur is None or cur["k"] != k:
             cur = {"k": k, "segs": [], "t0": a.get("ts"), "t1": b.get("ts"), "m": 0.0,
-                   "hr": []}
+                   "secs": 0.0, "timed": True, "hr": []}
             out.append(cur)
-        cur["segs"].append((_bearing_deg(a["lat"], a["lon"], b["lat"], b["lon"]), d))
+        if 0 < g <= 200 and d > 0:
+            cur["segs"].append((_bearing_deg(a["lat"], a["lon"], b["lat"], b["lon"]), d))
         cur["m"] += d
+        if dt is None:
+            cur["timed"] = False
+        else:
+            cur["secs"] += dt
         cur["t1"] = b.get("ts")
         if b.get("hr"):
             cur["hr"].append(b["hr"])
@@ -6618,6 +6657,8 @@ def garmin_run_weather(activity_id: str) -> dict:
     frente (positivo) o a favor (negativo) y lateral según tu rumbo, la temperatura, la
     humedad y el punto de rocío a esa hora, más tu ritmo y FC media de ese km. Clima horario
     de Open-Meteo (a 10 m; a tu altura el viento es menor), sin coordenadas en la respuesta.
+    Los km se cortan con la distancia de Garmin y el ritmo usa el tiempo con el reloj
+    corriendo (sin pausas), como los splits del reloj; el último tramo trae partial=true.
     Sirve para explicar un km lento o una FC alta; no corrige el ritmo. Solo lectura."""
     try:
         aid = str(activity_id).strip()
@@ -6627,7 +6668,14 @@ def garmin_run_weather(activity_id: str) -> dict:
         pts = _points_from_details(details)
         if len(pts) < 10 or not any(p.get("ts") for p in pts):
             return {"error": "Esta actividad no tiene GPS con hora (¿cinta o interior?)."}
-        kms = _km_splits_with_heading(pts)
+        total_m = None
+        if not all(p.get("dist") is not None for p in pts):
+            try:
+                a = _call("get_activity", aid) or {}
+                total_m = ({**a, **(a.get("summaryDTO") or {})}).get("distance")
+            except Exception:  # noqa: BLE001
+                total_m = None
+        kms = _km_splits_with_heading(pts, total_m)
         if not kms:
             return {"error": "El recorrido con GPS es demasiado corto."}
         ts = [p["ts"] for p in pts if p.get("ts")]
@@ -6668,13 +6716,16 @@ def garmin_run_weather(activity_id: str) -> dict:
             head = cross = None
             if wfrom is not None and wspd is not None:
                 parts = [(_wind_parts(b, wfrom, wspd), m) for b, m in s["segs"]]
-                head = round(sum(p[0] * m for p, m in parts) / s["m"], 1)
-                cross = round(sum(p[1] * m for p, m in parts) / s["m"], 1)
-            secs = (s["t1"] - s["t0"]) if s["t0"] and s["t1"] else None
+                seg_m = sum(m for _, m in parts)
+                if seg_m:
+                    head = round(sum(p[0] * m for p, m in parts) / seg_m, 1)
+                    cross = round(sum(p[1] * m for p, m in parts) / seg_m, 1)
+            secs = s["secs"] if s["timed"] and s["secs"] > 0 else None
             t = _hourly_at(h, "temperature_2m", mid) if mid else None
             rh = _hourly_at(h, "relative_humidity_2m", mid) if mid else None
             dp = _hourly_at(h, "dew_point_2m", mid) if mid else None
             rows.append({"km": s["k"] + 1, "meters": round(s["m"]),
+                         "partial": s["m"] < PARTIAL_KM_M,
                          "pace_min_km": _pace(s["m"] / secs) if secs else None,
                          "avg_hr": round(sum(s["hr"]) / len(s["hr"])) if s["hr"] else None,
                          "headwind_kmh": head, "crosswind_kmh": cross,
@@ -6716,6 +6767,9 @@ def garmin_run_weather(activity_id: str) -> dict:
 # Plan frente a lo hecho: el entrenamiento agendado ese día (pasos con su duración o
 # distancia y su objetivo de ritmo o FC) frente a los bloques que el reloj grabó al seguirlo
 # (splits tipados INTERVAL_*), en orden. Las repeticiones se despliegan.
+HR_TOLERANCE_BPM = 2        # la FC media de un bloque a 1-2 lpm del límite cuenta en el objetivo
+LONGER_PCT, SHORTER_PCT = 120, 80   # duración o distancia hecha frente a la planeada
+
 _STEP_TO_BLOCK = {"warmup": "INTERVAL_WARMUP", "interval": "INTERVAL_ACTIVE",
                   "active": "INTERVAL_ACTIVE", "recovery": "INTERVAL_RECOVERY",
                   "rest": "INTERVAL_REST", "cooldown": "INTERVAL_COOLDOWN",
@@ -6784,18 +6838,26 @@ def _check_step(p: dict, b: dict, floors: Optional[list]) -> dict:
                 z = int(t["zone"])
                 lo = floors[z - 1] if 0 < z <= len(floors) else None
                 hi = floors[z] - 1 if z < len(floors) else None
-            if lo and hr < lo:
+            if lo and hr < lo - HR_TOLERANCE_BPM:
                 r["result"] = "FC por debajo"
                 r["off_bpm"] = round(hr - lo)
-            elif hi and hr > hi:
+            elif hi and hr > hi + HR_TOLERANCE_BPM:
                 r["result"] = "FC por encima"
                 r["off_bpm"] = round(hr - hi)
             else:
                 r["result"] = "en el objetivo"
+                if (lo and hr < lo) or (hi and hr > hi):
+                    r["off_bpm"] = round(hr - lo) if lo and hr < lo else round(hr - hi)
+                    r["within_tolerance"] = True
+    pct = None
     if p.get("minutes") and dur:
-        r["duration_pct"] = round(dur / 60 / p["minutes"] * 100)
+        r["duration_pct"] = pct = round(dur / 60 / p["minutes"] * 100)
     if p.get("km") and dist:
-        r["distance_pct"] = round(dist / 1000 / p["km"] * 100)
+        r["distance_pct"] = pct = round(dist / 1000 / p["km"] * 100)
+    if pct is not None and pct > LONGER_PCT:
+        r["length"] = "más largo"
+    elif pct is not None and pct < SHORTER_PCT:
+        r["length"] = "más corto"
     return r
 
 
@@ -6806,8 +6868,9 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
     """Compara el entrenamiento agendado en tu calendario de Garmin con lo que corriste ese
     día: paso a paso (calentamiento, series, recuperaciones, vuelta a la calma), lo planeado
     (minutos o km y objetivo de ritmo o FC) frente a lo hecho (bloque que grabó el reloj al
-    seguir el entrenamiento), con "en el objetivo", "más rápido", "más lento" o FC fuera, y un
-    resumen con el % de pasos de trabajo en el objetivo. date (ISO, por defecto hoy) o
+    seguir el entrenamiento), con "en el objetivo", "más rápido", "más lento" o FC fuera (con
+    2 lpm de tolerancia), "más largo" o "más corto" si la duración se aparta más de un 20 %, y
+    un resumen con el % de pasos de trabajo en el objetivo. date (ISO, por defecto hoy) o
     activity_id. Si corriste sin seguir el entrenamiento en el reloj no hay bloques: compara
     solo el total. Solo lectura."""
     try:
@@ -6898,11 +6961,15 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
             "faster": sum(1 for r in work if r["result"] == "más rápido"),
             "slower": sum(1 for r in work if r["result"] == "más lento"),
             "hr_out": sum(1 for r in work if r["result"].startswith("FC")),
+            "longer": sum(1 for r in rows if r.get("length") == "más largo"),
+            "shorter": sum(1 for r in rows if r.get("length") == "más corto"),
             "steps_not_done": sum(1 for r in rows if r["result"] == "no hecho"),
             "extra_blocks": max(0, len(blocks) - (i if rows else 0))}
         out["note"] = ("Cada paso se compara con el bloque que grabó el reloj (ritmo o FC media "
-                       "del bloque). Una serie apenas fuera del rango por cuestas, viento o "
-                       "calor no es un fallo: léelo con garmin_run_weather.")
+                       "del bloque). La FC media a 2 lpm o menos del límite cuenta en el "
+                       "objetivo (within_tolerance). length marca un paso más largo (>120 %) o "
+                       "más corto (<80 %) que lo planeado. Una serie apenas fuera del rango por "
+                       "cuestas, viento o calor no es un fallo: léelo con garmin_run_weather.")
         return out
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -7148,6 +7215,8 @@ def _points_from_details(details: dict) -> list[dict]:
     sp = idx.get("directspeed", idx.get("directenhancedspeed"))
     hr = idx.get("directheartrate")
     tsi = idx.get("directtimestamp")
+    di = idx.get("sumdistance")                      # metros acumulados (como los splits)
+    tti = idx.get("sumduration")                     # segundos con el reloj corriendo
     if la is None or lo is None:
         return []
 
@@ -7167,7 +7236,8 @@ def _points_from_details(details: dict) -> list[dict]:
             continue
         t = val(m, tsi)
         out.append({"lat": lat, "lon": lon, "speed": val(m, sp), "hr": val(m, hr),
-                    "ts": t / 1000.0 if t else None})
+                    "ts": t / 1000.0 if t else None, "dist": val(m, di),
+                    "tt": val(m, tti)})
     return out
 
 
