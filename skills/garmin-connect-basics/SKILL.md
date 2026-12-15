@@ -84,7 +84,9 @@ Body Battery...) instead of calling a daily tool many times. It reaches up to 3 
   first and last 300 m of each route are cut. Never repeat
   coordinates or addresses. While `counts_complete` is false, call `garmin_map_tiles` again:
   the new-tile counts are provisional until every run has been read.
-- Form and fatigue: `garmin_fitness_monitor`. Volume: `garmin_running_volume` (rolling km and
+- Load: Garmin's verdict comes first (status, acute load vs its optimal range, load ratio,
+  load focus: `garmin_load` in `garmin_fitness_monitor`); fitness, fatigue and form there are
+  a trend over weeks, not a traffic light for the day. Volume: `garmin_running_volume` (rolling km and
   year comparison).
 - To move a session: `garmin_reschedule_workout` (preview first, apply with the user's yes);
   do not recreate it. To fix one: confirm with the user, delete the old one, create the new one.

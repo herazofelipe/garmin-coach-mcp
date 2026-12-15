@@ -100,12 +100,6 @@ def test_fitness_series_matches_dashboard_formula(m):
     assert s[-1]["fitness"] == round(ctl, 1) and s[-1]["form_pct"] == round(form / prev * 100, 1)
 
 
-@pytest.mark.parametrize("pct,zone", [(25, "transición"), (10, "fresco"), (0, "zona gris"),
-                                      (-20, "entrenando"), (-35, "carga muy rápida")])
-def test_form_zones(m, pct, zone):
-    assert m._form_zone(pct)["zone"] == zone
-
-
 def test_monotony_and_strain(m):
     mono, strain = m._monotony([100, 0, 100, 0, 100, 0, 100])
     mean = 400 / 7
@@ -120,12 +114,23 @@ def test_fitness_tool(m, fake_garmin):
     acts = [{"startTimeLocal": f"{today - timedelta(days=k)} 07:00:00",
              "activityTrainingLoad": 80 + (k % 3) * 20} for k in range(0, 200)]
     acts.append({"startTimeLocal": f"{today} 18:00:00", "activityTrainingLoad": 50})
-    fake_garmin({"get_activities_by_date": acts})
+    status = {"mostRecentTrainingStatus": {"latestTrainingStatusData": {"d1": {
+        "primaryTrainingDevice": True, "trainingStatusFeedbackPhrase": "PRODUCTIVE_1",
+        "acuteTrainingLoadDTO": {"dailyTrainingLoadAcute": 396, "minTrainingLoadChronic": 229,
+                                 "maxTrainingLoadChronic": 429,
+                                 "dailyAcuteChronicWorkloadRatio": 1.3,
+                                 "acwrStatus": "OPTIMAL"}}}}}
+    fake_garmin({"get_activities_by_date": acts, "get_training_status": status})
     out = m.garmin_fitness_monitor(days=28, include_series=True)
-    assert out["date"] == today.isoformat() and out["form_zone"]["zone"]
+    assert out["date"] == today.isoformat()
     assert out["series"][-1]["load"] > 100                   # two activities on the same day
-    assert out["acwr"] is not None and out["monotony_7d"] is not None
+    assert "acwr" not in out and "form_zone" not in out       # veredicto: el de Garmin
+    g = out["garmin_load"]
+    assert g["load_ratio"] == 1.3 and g["acute_vs_range"] == "óptimo"
+    assert out["trend"]["form_pct"] is not None and out["monotony_7d"] is not None
     assert 4 <= len(out["weekly"]) <= 6
+    w = out["weekly"][-1]                                     # mismo momento: cierre del día
+    assert w["form_pct"] == round((w["fitness"] - w["fatigue"]) / w["fitness"] * 100, 1)
 
 
 # ---- running volume ------------------------------------------------------- #

@@ -7067,31 +7067,40 @@ def garmin_plan_vs_actual(date: Optional[str] = None,
 
 
 # --------------------------------------------------------------------------- #
-# Herramientas — monitor de forma y fatiga (LECTURA)
+# Herramientas — monitor de carga y forma (LECTURA)
 # --------------------------------------------------------------------------- #
-# Con la carga de entrenamiento de Garmin de cada actividad (EPOC, todas las actividades):
-# estado físico = media exponencial de 42 días, fatiga = de 7 días, forma = estado físico
-# menos fatiga del día anterior, en % del estado físico (zonas de Intervals.icu). Arranca con
-# la carga media de las primeras 6 semanas de la ventana de 12 meses, igual que el tablero.
-# Además: relación aguda:crónica (carga de 7 días / media semanal de 28 días), monotonía
-# (media / desviación estándar de la carga diaria de 7 días) y tensión (carga de 7 días ×
-# monotonía), de Foster (1998).
-FORM_ZONES = ((20, None, "transición", "perdiendo estado físico"),
-              (5, 20, "fresco", "listo para competir"),
-              (-10, 5, "zona gris", "mantienes"),
-              (-30, -10, "entrenando", "zona óptima de entrenamiento"),
-              (None, -30, "carga muy rápida",
-               "fatiga alta: la carga sube muy rápido (no predice lesiones)"))
+# El veredicto de carga es el de Garmin (estado, carga aguda frente a su rango óptimo
+# personal, relación aguda:crónica, enfoque de 4 semanas): es lo que muestra el reloj y su
+# rango se ajusta al historial del corredor. Como tendencia, con la carga de Garmin de cada
+# actividad (EPOC): estado físico = media exponencial de 42 días, fatiga = de 7 días, forma =
+# estado físico menos fatiga del día anterior, en % del estado físico; arranca con la carga
+# media de las primeras 6 semanas de la ventana de 12 meses, igual que el tablero. Sin zonas
+# de forma: una sesión grande la hunde unos días y contradecía a Garmin. Monotonía (media /
+# desviación estándar de la carga diaria de 7 días) y tensión (carga de 7 días × monotonía),
+# de Foster (1998), que Garmin no da.
 MONOTONY_HIGH = 2.0
 
 
-def _form_zone(pct: Optional[float]) -> Optional[dict]:
-    if pct is None:
+def _garmin_load(day: str) -> Optional[dict]:
+    """El veredicto de carga de Garmin (el que muestra el reloj): estado, carga aguda frente a
+    su rango óptimo, relación aguda:crónica y enfoque de 4 semanas."""
+    try:
+        ts = _slim_training_status(_call("get_training_status", day))
+    except Exception:  # noqa: BLE001
         return None
-    for lo, hi, name, meaning in FORM_ZONES:
-        if (lo is None or pct >= lo) and (hi is None or pct < hi):
-            return {"zone": name, "meaning": meaning}
-    return None
+    if not isinstance(ts, dict):
+        return None
+    ld = ts.get("load") or {}
+    lo, hi = (ld.get("chronic_optimal_range") or [None, None])[:2]
+    acute = ld.get("acute")
+    where = None
+    if isinstance(acute, (int, float)) and isinstance(lo, (int, float)) \
+            and isinstance(hi, (int, float)):
+        where = "bajo" if acute < lo else "alto" if acute > hi else "óptimo"
+    return {"status": ts.get("status"), "acute_load": acute, "optimal_range": [lo, hi],
+            "acute_vs_range": where, "load_ratio": ld.get("acwr"),
+            "load_ratio_status": ld.get("acwr_status"),
+            "load_focus": (ts.get("load_balance_4w") or {}).get("feedback")}
 
 
 def _daily_load(acts: list) -> dict[str, float]:
@@ -7142,17 +7151,18 @@ def _monotony(loads: list[float]) -> tuple[Optional[float], Optional[float]]:
 
 
 @_bg_tool(name="garmin_fitness_monitor",
-          annotations={"title": "Monitor de forma y fatiga", **_RO})
+          annotations={"title": "Monitor de carga y forma", **_RO})
 def garmin_fitness_monitor(days: int = 90, include_series: bool = False) -> dict:
-    """Monitor de forma y fatiga con la carga de Garmin de todas tus actividades: estado
-    físico (42 días), fatiga (7 días), forma en % del estado físico con su zona (transición,
-    fresco, zona gris, entrenando, carga muy rápida), relación aguda:crónica, monotonía y tensión
-    de los últimos 7 días, y una tabla semanal del periodo (days: 28 a 365). Con
-    include_series=true agrega la serie diaria. Mismo cálculo que el tablero. Solo lectura.
+    """Monitor de carga: el veredicto es el de Garmin (estado de entrenamiento, carga aguda
+    frente a su rango óptimo personal, relación aguda:crónica y enfoque de 4 semanas), y
+    como contexto la tendencia de estado físico (42 días), fatiga (7 días) y forma con la
+    carga de Garmin de todas tus actividades, la monotonía y la tensión de los últimos 7
+    días y una tabla semanal del periodo (days: 28 a 365). Con include_series=true agrega la
+    serie diaria. Misma tendencia que el tablero. Solo lectura.
 
-    Monotonía de 2 o más con carga alta se asocia a enfermedad y mal rendimiento (Foster
-    1998). La carga de Garmin es EPOC, no TSS: compara tendencias y zonas, no números con
-    otras apps. Indicador de entrenamiento, no un dispositivo médico.
+    La forma 42/7 es una tendencia, no un semáforo: una sola sesión grande la hunde unos
+    días. Monotonía de 2 o más con carga alta se asocia a enfermedad y mal rendimiento
+    (Foster 1998). Indicador de entrenamiento, no un dispositivo médico.
     """
     try:
         days = max(28, min(int(days), 365))
@@ -7164,9 +7174,7 @@ def garmin_fitness_monitor(days: int = 90, include_series: bool = False) -> dict
             return {"error": "Garmin no trajo carga de entrenamiento en tus actividades."}
         today = series[-1]
         last7 = [r["load"] for r in series[-7:]]
-        last28 = [r["load"] for r in series[-28:]]
         mono, strain = _monotony(last7)
-        acute, chronic_wk = sum(last7), sum(last28) / 4
         period = [r for r in series if r["date"] >= (end - timedelta(days=days)).isoformat()]
         weeks: dict[str, list] = {}
         for r in period:
@@ -7176,21 +7184,26 @@ def garmin_fitness_monitor(days: int = 90, include_series: bool = False) -> dict
         for monday in sorted(weeks):
             rs = weeks[monday]
             wm, ws = _monotony([r["load"] for r in rs])
+            fit, fat = rs[-1]["fitness"], rs[-1]["fatigue"]
+            # Estado físico, fatiga y forma del mismo momento: al cierre del último día.
             weekly.append({"week_of": monday, "load": sum(r["load"] for r in rs),
-                           "fitness": rs[-1]["fitness"], "fatigue": rs[-1]["fatigue"],
-                           "form_pct": rs[-1]["form_pct"], "monotony": wm, "strain": ws})
-        out = {"date": today["date"], "fitness": today["fitness"], "fatigue": today["fatigue"],
-               "form": today["form"], "form_pct": today["form_pct"],
-               "form_zone": _form_zone(today["form_pct"]),
-               "load_7d": round(acute), "load_28d_weekly_avg": round(chronic_wk),
-               "acwr": round(acute / chronic_wk, 2) if chronic_wk > 0 else None,
+                           "fitness": fit, "fatigue": fat,
+                           "form_pct": round((fit - fat) / fit * 100, 1) if fit > 0 else None,
+                           "monotony": wm, "strain": ws})
+        out = {"date": today["date"],
+               "garmin_load": _garmin_load(today["date"]),
+               "trend": {"fitness": today["fitness"], "fatigue": today["fatigue"],
+                         "form": today["form"], "form_pct": today["form_pct"]},
+               "load_7d": round(sum(last7)),
                "monotony_7d": mono, "strain_7d": strain,
                "monotony_high": bool(mono and mono >= MONOTONY_HIGH),
                "weekly": weekly,
-               "note": ("Estado físico, fatiga y forma: medias exponenciales de 42 y 7 días de "
-                        "la carga de Garmin (Banister; zonas de forma de Intervals.icu). "
-                        "Monotonía y tensión: Foster 1998. La carga de Garmin es EPOC, no TSS. "
-                        "Indicador de entrenamiento, no un dispositivo médico.")}
+               "note": ("El veredicto de carga es el de Garmin (garmin_load): su rango óptimo se "
+                        "ajusta a tu historial. Estado físico, fatiga y forma son medias "
+                        "exponenciales de 42 y 7 días de la carga de Garmin (Banister): léelos "
+                        "como tendencia de semanas, no como semáforo del día. Monotonía y "
+                        "tensión: Foster 1998. Indicador de entrenamiento, no un dispositivo "
+                        "médico.")}
         if include_series:
             out["series"] = period
         return out
