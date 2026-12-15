@@ -101,7 +101,7 @@ def test_fitness_series_matches_dashboard_formula(m):
 
 
 @pytest.mark.parametrize("pct,zone", [(25, "transición"), (10, "fresco"), (0, "zona gris"),
-                                      (-20, "entrenando"), (-35, "riesgo alto")])
+                                      (-20, "entrenando"), (-35, "carga muy rápida")])
 def test_form_zones(m, pct, zone):
     assert m._form_zone(pct)["zone"] == zone
 

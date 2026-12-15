@@ -393,3 +393,24 @@ def test_no_skin_sensor_is_harmless(m, fake_garmin):
     _device_backend(fake_garmin, factor=1.0, nights_new=200)
     r = m.garmin_hrv_analysis(END.isoformat())
     assert r["skin_temp"] is None and r["device_change"] is None
+
+
+def test_dynamics_window_uses_timer_minutes_of_active_blocks(m, fake_garmin):
+    # Two active blocks of 30 and 20 timer minutes with a 5-min stop inside the first one
+    # (wall clock 35 min): the window is 50 min, not 55.
+    rows = [{"metrics": [140, 3.0, k]} for k in range(0, 3600, 10)]
+    details = {"metricDescriptors": [
+        {"key": "directHeartRate", "metricsIndex": 0}, {"key": "directSpeed", "metricsIndex": 1},
+        {"key": "sumElapsedDuration", "metricsIndex": 2}],
+        "activityDetailMetrics": rows}
+    splits = [{"type": "INTERVAL_WARMUP", "startTimeGMT": "2026-12-13T13:00:00.0",
+               "endTimeGMT": "2026-12-13T13:05:00.0", "duration": 300},
+              {"type": "INTERVAL_ACTIVE", "startTimeGMT": "2026-12-13T13:05:00.0",
+               "endTimeGMT": "2026-12-13T13:40:00.0", "duration": 1800},
+              {"type": "INTERVAL_ACTIVE", "startTimeGMT": "2026-12-13T13:40:00.0",
+               "endTimeGMT": "2026-12-13T14:00:00.0", "duration": 1200}]
+    fake_garmin({"get_activity_details": details,
+                 "get_activity_typed_splits": {"splits": splits}})
+    out = m.garmin_get_activity_dynamics("1")
+    assert out["analysis_window"].endswith("50.0 min")
+    assert "progresivo" in out["decoupling_note"]

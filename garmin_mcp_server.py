@@ -2466,7 +2466,12 @@ def garmin_get_activity_dynamics(activity_id: str) -> dict:
                 tt = [(v + base) if v is not None else None for v in t]
             mask = [tt[i] is not None and any(a <= tt[i] <= b for a, b in active)
                     for i in range(n)]
-            win_min = round(sum(b - a for a, b in active) / 60.0, 1)
+            # Minutos con el reloj corriendo (duration del bloque); sin ella, de inicio a fin.
+            durs = [x.get("duration") for x in splits if x.get("type") == "INTERVAL_ACTIVE"
+                    and x.get("startTimeGMT") and x.get("endTimeGMT")]
+            secs = (sum(durs) if durs and all(isinstance(d, (int, float)) for d in durs)
+                    else sum(b - a for a, b in active))
+            win_min = round(secs / 60.0, 1)
             window = f"{len(active)} bloque(s) activo(s), {win_min} min"
         else:
             mask = [True] * n
@@ -2495,9 +2500,11 @@ def garmin_get_activity_dynamics(activity_id: str) -> dict:
             "reference": "decoupling <5% buen acople; >5-10% deriva/fatiga",
         }
         if len(active) > 1:
-            out["decoupling_note"] = ("Varios bloques activos (intervalos): el desacople "
-                                      "compara la primera mitad de los bloques con la "
-                                      "segunda; solo es interpretable en rodajes continuos.")
+            out["decoupling_note"] = ("Varios bloques activos (intervalos o un progresivo "
+                                      "por bloques): el desacople compara la primera mitad "
+                                      "de los bloques con la segunda y no mide resistencia "
+                                      "aeróbica si cambia el ritmo; solo es interpretable en "
+                                      "rodajes continuos a ritmo estable.")
         return out
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -6989,7 +6996,8 @@ FORM_ZONES = ((20, None, "transición", "perdiendo estado físico"),
               (5, 20, "fresco", "listo para competir"),
               (-10, 5, "zona gris", "mantienes"),
               (-30, -10, "entrenando", "zona óptima de entrenamiento"),
-              (None, -30, "riesgo alto", "la carga sube muy rápido"))
+              (None, -30, "carga muy rápida",
+               "fatiga alta: la carga sube muy rápido (no predice lesiones)"))
 MONOTONY_HIGH = 2.0
 
 
@@ -7054,7 +7062,7 @@ def _monotony(loads: list[float]) -> tuple[Optional[float], Optional[float]]:
 def garmin_fitness_monitor(days: int = 90, include_series: bool = False) -> dict:
     """Monitor de forma y fatiga con la carga de Garmin de todas tus actividades: estado
     físico (42 días), fatiga (7 días), forma en % del estado físico con su zona (transición,
-    fresco, zona gris, entrenando, riesgo alto), relación aguda:crónica, monotonía y tensión
+    fresco, zona gris, entrenando, carga muy rápida), relación aguda:crónica, monotonía y tensión
     de los últimos 7 días, y una tabla semanal del periodo (days: 28 a 365). Con
     include_series=true agrega la serie diaria. Mismo cálculo que el tablero. Solo lectura.
 
