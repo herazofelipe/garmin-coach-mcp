@@ -7276,13 +7276,16 @@ def garmin_running_volume(years: int = 3) -> dict:
                              "runs": sum(v for k, v in n_day.items()
                                          if y0.isoformat() <= k <= stop.isoformat()),
                              "km_by_month": months, "cumulative_weekly": cum})
+        while len(per_year) > 1 and per_year[0]["runs"] == 0:   # años antes de empezar a correr
+            per_year.pop(0)
         cur, prev = per_year[-1], (per_year[-2] if len(per_year) > 1 else None)
         return {"date": end.isoformat(), "rolling": rolling, "last_12_weeks": last12,
                 "years": per_year,
-                "this_year_vs_last_to_date_km": (round(cur["km_to_date"] - prev["km_to_date"], 1)
+                "diff_vs_last_year_to_date_km": (round(cur["km_to_date"] - prev["km_to_date"], 1)
                                                  if prev else None),
                 "note": "Solo carreras (calle, pista, trail y cinta). km a la misma fecha = del "
-                        "1 de enero al mismo día y mes de hoy en cada año."}
+                        "1 de enero al mismo día y mes de hoy en cada año; diff_vs_last_year_to_date_km = este año "
+                        "menos el anterior a la misma fecha. Se omiten los años anteriores a tu primera carrera."}
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -7933,7 +7936,8 @@ def garmin_poster(year: Optional[int] = None, privacy_m: int = MAP_PRIVACY_M,
             fr = _Frame(t, cell, int(cell * 0.82), int(cell * 0.12))
             dr.line([(x0 + x, y0 + y) for x, y in (fr.xy(la, lo) for la, lo in t)],
                     fill=(240, 140, 60), width=max(2, cell // 70), joint="curve")
-            day = str(a.get("startTimeLocal") or "")[5:10].replace("-", "/")
+            iso = str(a.get("startTimeLocal") or "")[:10]
+            day = f"{iso[8:10]}/{iso[5:7]}"  # dd/mm
             km = (a.get("distance") or 0) / 1000
             dr.text((x0 + cell * 0.12, y0 + cell * 0.82), f"{day} · {km:.1f} km".replace(".", ","),
                     fill=(150, 150, 150), font=lab)

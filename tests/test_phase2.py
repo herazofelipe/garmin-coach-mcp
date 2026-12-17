@@ -151,7 +151,7 @@ def test_volume_tool(m, fake_garmin, monkeypatch):
     assert set(y) == {2024, 2025, 2026}
     assert y[2026]["km_to_date"] == 30 and y[2025]["km_to_date"] == 5
     assert y[2025]["km_total"] == 25 and y[2025]["km_by_month"][5] == 20
-    assert out["this_year_vs_last_to_date_km"] == 25
+    assert out["diff_vs_last_year_to_date_km"] == 25
     assert y[2026]["cumulative_weekly"][-1]["km"] == 30
     assert len(out["last_12_weeks"]) == 12 and out["last_12_weeks"][-1]["km"] == 10
 
@@ -179,3 +179,11 @@ def test_marathon_shape_week_and_long_parts(m):
     assert shape2["long_part_pct"] == pytest.approx(110, abs=1)
     old = [_run(d(200), 60, 30, 140, 1)]                     # fuera de las dos ventanas
     assert m._marathon_shape(old, 45, end)["percent"] == 0
+
+
+def test_volume_skips_years_before_first_run(m, fake_garmin):
+    fake_garmin({"get_activities_by_date": [
+        {"startTimeLocal": "2026-03-01 06:00:00", "distance": 8000}]})
+    out = m.garmin_running_volume(years=3)
+    assert [r["year"] for r in out["years"]] == [2026]
+    assert out["diff_vs_last_year_to_date_km"] is None

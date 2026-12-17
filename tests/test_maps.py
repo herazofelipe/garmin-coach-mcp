@@ -202,3 +202,14 @@ def test_basemap_zoom_keeps_tile_count_bounded(m, monkeypatch):
         img = m._basemap(1000, 1000, scale, -0.3 * scale, -0.4 * scale)
         assert img is not None and img.size == (1000, 1000)
     assert len(m._basemap_cache) <= 3 * m.MAP_BASEMAP_MAX_TILES
+
+
+def test_poster_dates_are_day_month(m, garmin_maps, monkeypatch):
+    from PIL import ImageDraw
+    texts = []
+    orig = ImageDraw.ImageDraw.text
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text",
+                        lambda self, xy, t, *a, **k: (texts.append(t), orig(self, xy, t, *a, **k))[1])
+    m.garmin_poster(include_png=True)
+    today = date.fromisoformat(m._d(None))
+    assert any(t.startswith(f"{today:%d/%m} · ") for t in texts)
