@@ -1847,13 +1847,88 @@ def garmin_get_stress(date: Optional[str] = None) -> dict:
     return out
 
 
+
+# ------------------------------------------------------------------ horario e hipnograma del sueño
+_SLEEP_STAGE = {0: "deep", 1: "light", 2: "rem", 3: "awake"}
+
+
+def _local_ms_iso(ms: Any) -> Optional[str]:
+    """'YYYY-MM-DDTHH:MM' de un instante que Garmin da en milisegundos de hora local
+    (sleepStartTimestampLocal, localSleepStartTimeInMillis): se lee como si fuera UTC."""
+    if not isinstance(ms, (int, float)) or isinstance(ms, bool) or ms <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _gmt_ms(v: Any) -> Optional[float]:
+    """Milisegundos UTC de un instante de Garmin (número o texto ISO sin zona, en GMT)."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str) and len(v) >= 16:
+        try:
+            return datetime.fromisoformat(v.replace("Z", "")[:19]).replace(
+                tzinfo=timezone.utc).timestamp() * 1000.0
+        except ValueError:
+            return None
+    return None
+
+
+def _sleep_window(dto: dict) -> dict:
+    """Hora local de acostarte (inicio del sueño) y de levantarte (fin), tiempo en cama
+    y la diferencia local - GMT en ms para pasar las fases a hora local."""
+    dto = dto if isinstance(dto, dict) else {}
+    s_loc, e_loc = dto.get("sleepStartTimestampLocal"), dto.get("sleepEndTimestampLocal")
+    s_gmt, e_gmt = _gmt_ms(dto.get("sleepStartTimestampGMT")), _gmt_ms(dto.get("sleepEndTimestampGMT"))
+    off = None
+    if isinstance(s_loc, (int, float)) and s_gmt is not None:
+        off = float(s_loc) - s_gmt
+        if abs(off) > 14 * 3600 * 1000:
+            off = None
+    in_bed = None
+    if s_gmt is not None and e_gmt is not None and e_gmt > s_gmt:
+        in_bed = round((e_gmt - s_gmt) / 3600000.0, 2)
+    return {"bed_local": _local_ms_iso(s_loc), "wake_local": _local_ms_iso(e_loc),
+            "in_bed_h": in_bed, "offset_ms": off}
+
+
+def _hypnogram(levels: Any, offset_ms: Optional[float]) -> Optional[list]:
+    """Fases de la noche en tramos seguidos (sleepLevels de Garmin: 0 profundo,
+    1 ligero, 2 REM, 3 despierto), en hora local y con los tramos iguales unidos."""
+    if not isinstance(levels, list) or offset_ms is None:
+        return None
+    segs: list[dict] = []
+    for lv in levels:
+        if not isinstance(lv, dict):
+            continue
+        a, b = _gmt_ms(lv.get("startGMT")), _gmt_ms(lv.get("endGMT"))
+        lvl = lv.get("activityLevel")
+        if a is None or b is None or b <= a or not isinstance(lvl, (int, float)):
+            continue
+        stage = _SLEEP_STAGE.get(int(round(lvl)), "unmeasured")
+        if segs and segs[-1]["stage"] == stage and abs(segs[-1]["_b"] - a) < 90000:
+            segs[-1]["_b"] = b
+        else:
+            segs.append({"stage": stage, "_a": a, "_b": b})
+    out = []
+    for g in sorted(segs, key=lambda x: x["_a"]):
+        out.append({"start": _local_ms_iso(g["_a"] + offset_ms),
+                    "end": _local_ms_iso(g["_b"] + offset_ms),
+                    "stage": g["stage"], "min": round((g["_b"] - g["_a"]) / 60000.0)})
+    return out or None
+
+
 @mcp.tool(
     name="garmin_get_sleep",
     annotations={"title": "Detalle de sueño", "readOnlyHint": True,
                  "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 def garmin_get_sleep(date: Optional[str] = None) -> dict:
-    """Detalle del sueño de una noche (fases, puntuación, HRV nocturno, respiración).
+    """Detalle del sueño de una noche (fases, puntuación, HRV nocturno, respiración),
+    con la hora local en que te dormiste (bed_local) y despertaste (wake_local), el tiempo
+    en cama y el hipnograma: los tramos de profundo, ligero, REM y despierto en hora local.
 
     Args:
         date: Fecha ISO 'YYYY-MM-DD'. Por defecto hoy.
@@ -1866,6 +1941,7 @@ def garmin_get_sleep(date: Optional[str] = None) -> dict:
         data = _call("get_sleep_data", cdate) or {}
         s = data.get("dailySleepDTO", {}) or {}
         scores = s.get("sleepScores", {}) or {}
+        win = _sleep_window(s)
         return {
             "date": cdate,
             "sleep_score": (scores.get("overall") or {}).get("value"),
@@ -1885,6 +1961,11 @@ def garmin_get_sleep(date: Optional[str] = None) -> dict:
             "avg_respiration": data.get("avgSleepRespirationValue"),
             "body_battery_change": data.get("bodyBatteryChange"),
             "skin_temp_deviation_c": _skin_from_sleep(data)["deviation_c"],
+            "bed_local": win["bed_local"],
+            "wake_local": win["wake_local"],
+            "in_bed_h": win["in_bed_h"],
+            "awake_count": s.get("awakeCount"),
+            "hypnogram": _hypnogram(data.get("sleepLevels"), win["offset_ms"]),
         }
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -4488,7 +4569,9 @@ def _day_sleep(call, iso):
             "deep_h": _h(s.get("deepSleepSeconds")), "rem_h": _h(s.get("remSleepSeconds")),
             "awake_h": _h(s.get("awakeSleepSeconds")),
             "avg_overnight_hrv": data.get("avgOvernightHrv"),
-            "resting_hr": data.get("restingHeartRate")}
+            "resting_hr": data.get("restingHeartRate"),
+            "bed_local": _local_ms_iso(s.get("sleepStartTimestampLocal")),
+            "wake_local": _local_ms_iso(s.get("sleepEndTimestampLocal"))}
 
 
 def _day_rhr(call, iso):
@@ -4623,7 +4706,11 @@ def _r_sleep(row):
             "awake_h": _secs_h(_rfirst(row, "awakeSleepSeconds", "awakeTime",
                                        "awakeTimeInSeconds")),
             "avg_overnight_hrv": _rfirst(row, "avgOvernightHrv", "overnightHrv"),
-            "resting_hr": _rfirst(row, "restingHeartRate", "restingHR")}
+            "resting_hr": _rfirst(row, "restingHeartRate", "restingHR"),
+            "bed_local": _local_ms_iso(_rfirst(row, "localSleepStartTimeInMillis",
+                                               "sleepStartTimestampLocal")),
+            "wake_local": _local_ms_iso(_rfirst(row, "localSleepEndTimeInMillis",
+                                                "sleepEndTimestampLocal"))}
 
 
 def _r_stress(row):
@@ -4701,11 +4788,25 @@ def _daily_series(metric: str, d0: _date, d1: _date, force_per_day: bool = False
                 got = {}
         if got:
             used["range"] += 1
+            if metric == "sleep":
+                _fill_sleep_times(got)
         else:
             got = _per_day(_DAILY[metric], isos)
             used["per_day"] += 1
         recs.update(got)
     return recs, used
+
+
+def _fill_sleep_times(got: dict[str, dict]) -> None:
+    """Si el resumen por rango no trae la hora de dormir y despertar, la toma noche a
+    noche del detalle de sueño (solo esas dos horas; el resto queda como vino)."""
+    need = [d for d, r in got.items() if r.get("total_h") and not r.get("bed_local")]
+    if not need or len(need) < len(got) / 2:
+        return
+    extra = _per_day(_day_sleep, need)
+    for d, r in extra.items():
+        got[d]["bed_local"] = r.get("bed_local")
+        got[d]["wake_local"] = r.get("wake_local")
 
 
 def _res_mode(resolution: Optional[str], n_days: int) -> str:

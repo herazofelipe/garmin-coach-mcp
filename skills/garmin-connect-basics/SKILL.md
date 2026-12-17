@@ -49,7 +49,10 @@ palpitations at rest or anything that sounds medical, tell the user to see a cli
 ## Trends
 
 Use `garmin_get_trend` for any multi-day series (HRV, resting HR, sleep, stress, VO2max,
-Body Battery...) instead of calling a daily tool many times. It reaches up to 3 years.
+Body Battery...) instead of calling a daily tool many times. It reaches up to 3 years. For sleep
+it also gives the local time you fell asleep and woke up each night (`bed_local`,
+`wake_local`); `garmin_get_sleep` adds the night's hypnogram (deep, light, REM and awake
+stretches in local time). Wearable sleep stages are estimates: read trends, not one night.
 
 ## Plans and workouts
 
