@@ -45,8 +45,24 @@ def garmin_maps(m, fake_garmin, monkeypatch):
 def test_tiles_of_a_point_and_interpolation(m):
     x, y = m._tile_of(0.0, 0.0, 14)
     assert (x, y) == (8192, 8192)
-    # Two points 6 km apart on the equator cross several tiles (~2.4 km each).
+    # Two points 6 km apart on the equator cross several zoom-14 tiles (~2.4 km each).
     assert len(m._tiles_of_track([(0.0, 0.0), (0.0, 0.054)])) >= 3
+
+
+def test_one_km_grid(m):
+    n = m._grid_n(4.7)
+    side_km = m._EARTH_CIRC_KM * math.cos(math.radians(4.7)) / n
+    assert abs(side_km - 1.0) < 0.01
+    # 6 km along the equator with 1 km squares: 6 or 7 squares, all in one row.
+    ts = m._tiles_of_track([(0.0, 0.0005), (0.0, 0.054)], n=m._grid_n(0.0))
+    assert 6 <= len(ts) <= 7 and len({y for _, y in ts}) == 1
+
+
+def test_map_tiles_reports_one_km(m, garmin_maps):
+    out = m.garmin_map_tiles(include_png=True)
+    assert out["tile_km"] == 1.0 and "zoom" not in out
+    # A ~6.6 km loop of radius 3.3 km covers more 1 km squares than zoom-14 tiles would.
+    assert out["tiles"] >= 15
 
 
 def test_max_square_and_cluster(m):

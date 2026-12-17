@@ -7300,11 +7300,13 @@ def garmin_running_volume(years: int = 3) -> dict:
 # calor y el póster no. Las
 # respuestas en texto nunca llevan coordenadas ni números de cuadrícula, solo conteos. Las
 # imágenes solo viajan dentro del conector (ruta secreta): no hay otra dirección pública.
-# Cuadrículas (como VeloViewer / Statshunters): cuadros del mapa a zoom 14 (unos 2,4 km de lado
-# en el ecuador) por los que pasó al menos una carrera; el cuadrado más grande totalmente
+# Cuadrículas (como VeloViewer / Statshunters, pero de 1 km): cuadros de unos 1 x 1 km por los
+# que pasó al menos una carrera; el cuadrado más grande totalmente
 # visitado (max square) y el grupo más grande de cuadros visitados cuyos 4 vecinos también lo
 # están (max cluster).
-MAP_ZOOM = 14
+MAP_ZOOM = 14                   # mapa de fondo y compatibilidad
+MAP_CELL_KM = 1.0               # lado de los cuadros del contador
+_EARTH_CIRC_KM = 40075.017
 MAP_PRIVACY_M = 300
 MAP_TRACK_POINTS = 400          # puntos guardados por actividad (para cuadrículas y rutas)
 MAP_AREA_KM = 25                # zona principal: radio alrededor del centro de tus carreras
@@ -7388,24 +7390,36 @@ def _merc(lat: float, lon: float) -> tuple[float, float]:
     return (lon + 180.0) / 360.0, 0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)
 
 
-def _tile_of(lat: float, lon: float, z: int = MAP_ZOOM) -> tuple[int, int]:
+def _tile_of(lat: float, lon: float, z: int = MAP_ZOOM, n: Optional[int] = None) -> tuple[int, int]:
+    """Cuadro de la cuadrícula de n x n en Web Mercator (por defecto los de zoom z)."""
     x, y = _merc(lat, lon)
-    n = 2 ** z
+    n = n or 2 ** z
     return int(x * n), int(y * n)
 
 
-def _tiles_of_track(track: list, z: int = MAP_ZOOM) -> set:
+def _grid_n(lat_ref: float, km: float = MAP_CELL_KM) -> int:
+    """Cuadros por vuelta al mundo para que midan unos km de lado a la latitud de referencia
+    (redondeada al grado, para que la cuadrícula no cambie de una llamada a otra). Mercator
+    es conforme, así que el cuadro sale cuadrado; a 50 km de la latitud de referencia el lado
+    cambia menos del 1 %."""
+    ref = round(max(-80.0, min(80.0, lat_ref)))
+    return max(1, round(_EARTH_CIRC_KM * math.cos(math.radians(ref)) / km))
+
+
+def _tiles_of_track(track: list, z: int = MAP_ZOOM, n: Optional[int] = None) -> set:
     """Cuadros por los que pasa la ruta, interpolando entre puntos alejados."""
     out = set()
+    n = n or 2 ** z
+    step_km = max(0.05, _EARTH_CIRC_KM / n / 4)      # un cuarto del lado del cuadro
     for i, (lat, lon) in enumerate(track):
-        out.add(_tile_of(lat, lon, z))
+        out.add(_tile_of(lat, lon, n=n))
         if i:
             plat, plon = track[i - 1]
             d = _haversine_km(plat, plon, lat, lon)
-            steps = int(d / 0.5)
+            steps = int(d / step_km)
             for k in range(1, steps + 1):
                 f = k / (steps + 1)
-                out.add(_tile_of(plat + (lat - plat) * f, plon + (lon - plon) * f, z))
+                out.add(_tile_of(plat + (lat - plat) * f, plon + (lon - plon) * f, n=n))
     return out
 
 
@@ -7649,8 +7663,8 @@ def _load_tracks(runs: list, limit: int) -> tuple[list, int, int]:
           annotations={"title": "Cuadrículas del mapa (explorador)", **_RO})
 def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
                      include_png: bool = False) -> Any:
-    """Contador de cuadrículas, como VeloViewer o Statshunters: cuántos cuadros del mapa (zoom
-    14, unos 2,4 km de lado) has pisado corriendo en el periodo (days: 30 a 7300), los nuevos
+    """Contador de cuadrículas, como VeloViewer o Statshunters pero de 1 km: cuántos cuadros de
+    unos 1 x 1 km has pisado corriendo en el periodo (days: 30 a 7300), los nuevos
     de los últimos 30 días y de este año, el cuadrado más grande totalmente visitado y el grupo
     más grande de cuadros rodeados (max cluster), con una imagen de tu zona habitual sobre
     el mapa de calles (OpenStreetMap). Lee hasta max_new_activities carreras que aún no estén en memoria (10 a
@@ -7666,9 +7680,11 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
             return {"error": "No encontré carreras con GPS en el periodo."}
         end = _date.fromisoformat(_d(None))
         d30, y0 = (end - timedelta(days=29)).isoformat(), f"{end.year}-01-01"
+        lats = sorted(p[0] for _, t in loaded for p in t)
+        grid_n = _grid_n(lats[len(lats) // 2])
         all_t, before30, beforeyr = set(), set(), set()
         for a, t in sorted(loaded, key=lambda x: str(x[0].get("startTimeLocal") or "")):
-            ts = _tiles_of_track(t)
+            ts = _tiles_of_track(t, n=grid_n)
             day = str(a.get("startTimeLocal") or "")[:10]
             all_t |= ts
             if day < d30:
@@ -7679,7 +7695,8 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
         cluster = _max_cluster(all_t)
         # Imagen: cuadros de la zona habitual
         inside, outside = _main_area([t for _, t in loaded])
-        area_tiles = set().union(*[_tiles_of_track(t) for t in inside]) if inside else all_t
+        area_tiles = (set().union(*[_tiles_of_track(t, n=grid_n) for t in inside]) if inside
+                      else all_t)
         W = H = 1000
         xs = [x for x, _ in area_tiles]
         ys = [y for _, y in area_tiles]
@@ -7689,8 +7706,7 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
         ox = (W - nx * cell) // 2 - min(xs) * cell
         oy = top + (H - top - bottom - ny * cell) // 2 - min(ys) * cell
         # Mapa de fondo con los cuadros encima, semitransparentes, para ver las calles.
-        n14 = 2 ** MAP_ZOOM
-        base = _basemap(W, H, cell * n14, ox, oy)
+        base = _basemap(W, H, cell * grid_n, ox, oy)
         img = (base or PILImage.new("RGB", (W, H), _MAP_BG)).convert("RGBA")
         over = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         dr = ImageDraw.Draw(over)
@@ -7722,14 +7738,14 @@ def garmin_map_tiles(days: int = 3650, max_new_activities: int = 150,
         if base:
             img = _attribution(img)
         img = img.convert("RGB")
-        info = {"period_days": days, "zoom": MAP_ZOOM, "tiles": len(all_t), "basemap": bool(base),
+        info = {"period_days": days, "tile_km": MAP_CELL_KM, "tiles": len(all_t), "basemap": bool(base),
                 "new_last_30_days": len(all_t - before30),
                 "new_this_year": len(all_t - beforeyr),
                 "max_square": side, "max_cluster": len(cluster),
                 "runs_with_gps": len(loaded), "runs_in_period": len(runs),
                 "runs_pending": pending, "counts_complete": pending == 0,
                 "runs_outside_main_area_in_image": outside,
-                "note": ("Cuadros de zoom 14 (unos 2,4 km de lado), como VeloViewer. La imagen "
+                "note": ("Cuadros de unos 1 x 1 km (VeloViewer y Statshunters usan 2,4 km). La imagen "
                          "muestra tu zona habitual; los conteos usan todas "
                          "las carreras leídas. " + (f"Faltan {pending} carreras por leer (se "
                          "suman en la siguiente llamada): hasta entonces los cuadros nuevos "
