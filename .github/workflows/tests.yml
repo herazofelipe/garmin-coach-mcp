@@ -50,3 +50,7 @@ jobs:
           echo "${GL_SHA256}  gl.tgz" | sha256sum -c -
           tar xzf gl.tgz gitleaks
           ./gitleaks git . --config .gitleaks.toml --redact --no-banner -v
+      - name: Commit e-mails are noreply (author and committer, whole history)
+        run: |
+          bad=$(git log --format='%ae%n%ce' | sort -u | grep -vE '(@users\.noreply\.github\.com|^noreply@github\.com|^noreply@anthropic\.com)$' || true)
+          if [ -n "$bad" ]; then echo "Commits with a non-noreply e-mail (address not printed)."; exit 1; fi

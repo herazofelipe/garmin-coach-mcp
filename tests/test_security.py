@@ -329,3 +329,31 @@ def test_stale_token_without_credentials_still_fails_clearly(m, monkeypatch):
     with pytest.raises(m.GarminConnectAuthenticationError):
         m._build_client()
     assert log == ["token"]
+
+
+# --------------------------------------------------------------------------- #
+# Tools that write to Garmin (or elsewhere): an explicit, reviewed list
+# --------------------------------------------------------------------------- #
+WRITE_TOOLS = {
+    "garmin_create_course", "garmin_create_running_workout", "garmin_create_strength_workout",
+    "garmin_create_swim_workout", "garmin_delete_workout", "garmin_delete_workouts",
+    "garmin_reschedule_workout", "garmin_schedule_workout", "garmin_set_activity_gear",
+    "garmin_set_hr_zones", "garmin_set_primary_device", "garmin_set_sleep_schedule",
+    "garmin_unschedule_workout", "garmin_update_activity",
+
+}
+DESTRUCTIVE = {"garmin_delete_workout", "garmin_delete_workouts", "garmin_unschedule_workout",
+               "garmin_set_hr_zones"}
+
+
+def test_write_tools_are_exactly_these(m):
+    """Every tool declares read-only or not. A new tool that writes, or a read-only tool
+    that lost its flag, fails here until this list is updated on purpose."""
+    async def run():
+        async with Client(m.mcp) as c:
+            return await c.list_tools()
+    tools = asyncio.run(run())
+    assert all(t.annotations is not None for t in tools)
+    writes = {t.name for t in tools if not t.annotations.read_only_hint}
+    assert writes == WRITE_TOOLS
+    assert DESTRUCTIVE <= {t.name for t in tools if t.annotations.destructive_hint}
