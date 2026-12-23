@@ -89,39 +89,97 @@ def exigir_reporte(repo: Path, sha: str) -> None:
 # --------------------------------------------------------------------------- #
 # Qué se está subiendo
 # --------------------------------------------------------------------------- #
-def partes_push(cmd: str) -> list[list[str]] | None:
-    """Cada `git ... push ...` del comando, como lista de palabras; None si no hay."""
+SEPARADORES = {"&&", "||", ";", "|", "&", "(", ")", "|&", ";;"}
+PREFIJOS = {"sudo", "env", "time", "exec", "command", "nohup", "then", "do", "else", "!", "{"}
+CAMBIAN_HEAD = {"commit", "merge", "rebase", "cherry-pick", "revert", "am", "reset", "pull",
+                "checkout", "switch"}
+MERGE_API = re.compile(r"\bpulls/[^/\s]+/(merge|ccr/auto_merge)\b|\bgh\s+pr\s+merge\b")
+
+
+def comandos(cmd: str) -> list[list[str]]:
+    """El texto de Bash partido en comandos simples, sin redirecciones ni heredocs."""
+    cmd = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\s*$", r"\3", cmd, flags=re.S | re.M)
+    cmd = cmd.replace("\\\n", " ")
+    cmd = re.sub(r"\d*>>?\s*&\s*[\d-]+|&>>?\s*[^\s;&|()]+|\d*>>?\s*[^\s;&|()]+", " ", cmd)
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars="();|&\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
     try:
-        palabras = shlex.split(cmd, posix=True)
+        palabras = list(lex)
     except ValueError:
-        palabras = cmd.split()
-    pedazos, actual = [], []
-    for p in palabras:
-        if p in ("&&", "||", ";", "|"):
-            pedazos.append(actual)
+        palabras = re.sub(r"([;&|()\n]+)", r" \1 ", cmd).split(" ")
+    salida, actual = [], []
+    for w in palabras:
+        if w in SEPARADORES or (w and set(w) <= set("();|&\n")):
+            salida.append(actual)
             actual = []
-        else:
-            actual.append(p)
-    pedazos.append(actual)
-    pushes = []
-    for pz in pedazos:
-        if "git" not in pz:
+        elif w:
+            actual.append(w)
+    salida.append(actual)
+    limpios = []
+    for c in salida:
+        while c and (c[0] in PREFIJOS or re.match(r"^[A-Za-z_]\w*=", c[0])):
+            c = c[1:]
+        if c:
+            limpios.append(c)
+    return limpios
+
+
+def subcomando(c: list[str]) -> tuple[str, list[str], list[str]] | None:
+    """(subcomando de git, rutas de -C, palabras desde el subcomando); None si no es git."""
+    if Path(c[0]).name != "git":
+        return None
+    i, rutas = 1, []
+    while i < len(c) and c[i].startswith("-"):
+        if c[i] in ("-C", "-c", "--git-dir", "--work-tree"):
+            if c[i] == "-C" and i + 1 < len(c):
+                rutas.append(c[i + 1])
+            i += 1
+        i += 1
+    return (c[i], rutas, c[i:]) if i < len(c) else None
+
+
+def pushes(cmd: str, cwd: Path) -> list[tuple[list[str], Path]]:
+    """Cada `git push` del comando con el repo desde el que corre, siguiendo los `cd`."""
+    encontrados, aqui, cambia = [], cwd, None
+    for c in comandos(cmd):
+        if c[0] in ("bash", "sh", "zsh", "eval"):
+            for texto in c[1:]:
+                if " " in texto:
+                    encontrados += pushes(texto, aqui or cwd)
             continue
-        pz = pz[pz.index("git"):]
-        i = 1
-        while i < len(pz) and pz[i].startswith("-"):   # git -C ruta / -c clave=valor ...
-            i += 2 if pz[i] in ("-C", "-c") else 1
-        if i < len(pz) and pz[i] == "push":
-            pushes.append(pz)
-    return pushes or None
+        if c[0] in ("cd", "pushd"):
+            aqui = mover(aqui, next((x for x in c[1:] if not x.startswith("-")), "~"))
+            continue
+        g = subcomando(c)
+        if not g:
+            continue
+        sub, rutas, resto = g
+        if sub in CAMBIAN_HEAD:
+            cambia = sub
+        if sub != "push" or "--dry-run" in resto or "-n" in resto:
+            continue
+        repo = aqui
+        for r in rutas:
+            repo = mover(repo, r)
+        if repo is None:
+            bloquear("no se puede saber desde qué repo sale el push (la ruta usa variables). "
+                     "Hazlo con la ruta escrita: git -C /ruta/al/repo push ...")
+        if cambia:
+            bloquear(f"el push va en el mismo comando que `git {cambia}`, así que lo que se "
+                     "revisa no es lo que se sube. Haz el push en un comando aparte.")
+        encontrados.append((resto, repo))
+    return encontrados
 
 
-def repo_de(pz: list[str], cwd: Path) -> Path:
-    if "-C" in pz:
-        i = pz.index("-C")
-        if i + 1 < len(pz):
-            return (cwd / pz[i + 1]).resolve()
-    return cwd
+def mover(desde: Path | None, ruta: str) -> Path | None:
+    if "$" in ruta or "`" in ruta or ruta == "-":
+        return None
+    destino_ = Path(os.path.expanduser(ruta))
+    if destino_.is_absolute():
+        return destino_.resolve()
+    return None if desde is None else (desde / destino_).resolve()
 
 
 def destino(pz: list[str], repo: Path) -> tuple[str, list[str], bool]:
@@ -226,8 +284,7 @@ def revisar_pruebas(repo: Path) -> None:
         bloquear("las pruebas no pasan:\n" + (r.stdout + r.stderr)[-2000:])
 
 
-def revisar_push(pz: list[str], cwd: Path) -> None:
-    repo = repo_de(pz, cwd)
+def revisar_push(pz: list[str], repo: Path) -> None:
     if git(repo, "rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
         return
     ref, ramas, forzado = destino(pz, repo)
@@ -262,11 +319,11 @@ def main() -> None:
     if herramienta != "Bash":
         return
     cmd = entrada.get("command", "")
-    if re.search(r"\bgh\s+api\b.*pulls/\d+/merge", cmd):
+    if MERGE_API.search(cmd):
         bloquear("los merges a main se hacen con git push desde una copia local, para que "
                  "este hook pueda revisar las pruebas y el reporte.")
-    for pz in partes_push(cmd) or []:
-        revisar_push(pz, cwd)
+    for pz, repo in pushes(cmd, cwd):
+        revisar_push(pz, repo)
 
 
 if __name__ == "__main__":
