@@ -27,7 +27,9 @@ jobs:
           python -m pip install --require-hashes -r requirements.txt
           python -m pip install --require-hashes -r requirements-dev.txt
       - name: Known vulnerabilities in dependencies
-        run: pip-audit -r requirements.txt --require-hashes --progress-spinner off
+        # Only exception: CVE-2026-137940 (Pillow, ImageMath) has no fixed release on PyPI yet and the
+        # server never uses ImageMath. tests/test_audit_exception.py forces its removal with Pillow 13.1.0.
+        run: pip-audit -r requirements.txt --require-hashes --progress-spinner off --ignore-vuln CVE-2026-137940
       - name: Tests (security and behaviour)
         run: python -m pytest -q tests
 
