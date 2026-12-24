@@ -23,7 +23,7 @@ process on the runner's own Render service, reachable over HTTPS. There are no s
 | Path | Protection |
 |---|---|
 | Internet scanners | Only `/health` and the secret path exist; the server won't start in the cloud without a secret |
-| A secret committed by mistake | gitleaks in CI, a pre-push hook for Claude Code, scrubbed errors, masked path in logs |
+| A secret committed by mistake | gitleaks in CI, a pre-push hook for Claude Code, scrubbed errors, secret path masked in request logs |
 | Instructions hidden in text (activity names, courses) | Treated as data; deleting asks first, account settings need `apply=true` |
 | Malicious or vulnerable dependency | Hash-pinned versions, `pip-audit`, actions pinned by commit |
 | Host logs | One line per call: tool, result, timing. Never arguments, answers or error text |
@@ -33,6 +33,8 @@ process on the runner's own Render service, reachable over HTTPS. There are no s
 - Automatic login needs a Garmin account without two-step verification, and its password in
   Render's environment variables. If you don't accept that, use `GARMIN_TOKENS` only and renew
   it by hand when it expires.
+- When it starts, the server prints the full connector path once in your own host's logs, because
+  that is where you copy it from. Never share those logs or a screenshot of them.
 - Tool names appear in your own host's logs, so they show which features you use.
 
 **Rules for changes**

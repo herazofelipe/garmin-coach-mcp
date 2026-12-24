@@ -61,7 +61,7 @@ bundle includes the two skills for $8 instead of $10.
 `garmin_login_colab.ipynb` in Google Colab from your phone. Paste the printed value into
 `GARMIN_TOKENS` in Render. Treat it like a password.
 
-## Tools (57)
+## Tools (67)
 
 | Group | Tools |
 |---|---|
@@ -171,7 +171,8 @@ Your host's logs get one line per tool call, for example
 - `ms` is the total time, `garmin` the number of Garmin queries and `garmin_ms` the sum of their times.
   `garmin_fallos` counts failed queries; `login=si` means it had to sign in.
 
-Arguments, answers and error texts are never logged. See [SECURITY.md](SECURITY.md).
+Arguments, answers and error texts are never logged. The startup line does show your connector path,
+so don't share the logs. See [SECURITY.md](SECURITY.md).
 
 ## Important
 

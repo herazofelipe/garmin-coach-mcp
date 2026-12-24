@@ -414,3 +414,12 @@ def test_dynamics_window_uses_timer_minutes_of_active_blocks(m, fake_garmin):
     out = m.garmin_get_activity_dynamics("1")
     assert out["analysis_window"].endswith("50.0 min")
     assert "progresivo" in out["decoupling_note"]
+
+
+def test_readme_tool_count_matches_the_server():
+    import json
+    import re
+    from conftest import ROOT
+    tools = json.loads((ROOT / "tests" / "tool_schemas.json").read_text())
+    shown = re.search(r"^## Tools \((\d+)\)", (ROOT / "README.md").read_text(), re.M)
+    assert shown and int(shown.group(1)) == len(tools)
