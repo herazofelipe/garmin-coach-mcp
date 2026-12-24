@@ -10,4 +10,6 @@
 
 # Conventions
 - Tools that change something in Garmin show the change with `apply=false` and apply it only after the user says yes. The list of tools that write is `WRITE_TOOLS` in `tests/test_security.py`.
+- Before proposing security changes, read `SECURITY.md`: what is protected and what the design accepts.
+- Diagnose from the host logs first (lines starting with `llamada`, explained in the README). Log lines never include arguments, answers or error text.
 - Errors go through `_scrub`: no paths, tokens or internal details.

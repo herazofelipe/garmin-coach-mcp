@@ -29,6 +29,7 @@ Autenticación Claude -> servidor:
 from __future__ import annotations
 
 import base64
+import contextvars
 import difflib
 import functools
 import json
@@ -48,6 +49,7 @@ from typing import Any, Optional
 import anyio
 import mcp_types
 from fastmcp import Context, FastMCP
+from fastmcp.server.middleware import Middleware
 
 try:  # Tareas en segundo plano (SEP-2663); opcional: sin el paquete, todo es síncrono.
     from fastmcp_tasks import TasksExtension
@@ -133,6 +135,10 @@ def _masked_record(*args, **kwargs):
         if isinstance(rec.args, tuple):
             rec.args = tuple(x.replace(MCP_PATH, "/mcp/***") if isinstance(x, str) else x
                              for x in rec.args)
+    # Si una herramienta falla sin control, FastMCP escribe el error completo, que puede traer
+    # datos de Garmin. Se omite: el tipo y la línea ya quedan en el registro de llamadas.
+    if rec.name.startswith("fastmcp") and str(rec.msg).startswith("Error calling tool"):
+        rec.exc_info = rec.exc_text = None
     return rec
 
 
@@ -216,6 +222,115 @@ mcp = FastMCP(
 
 
 # --------------------------------------------------------------------------- #
+# Registro de llamadas (logs de Render)
+# --------------------------------------------------------------------------- #
+# Una línea por llamada: herramienta, resultado, duración y cuánto de eso fue Garmin. De un
+# error queda solo el tipo, el código HTTP y la línea del código donde ocurrió. NUNCA se
+# registran los parámetros, la respuesta ni el texto del error: pueden traer datos de salud,
+# ubicación o credenciales. tests/test_call_log.py lo comprueba.
+_call_rec: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("call_rec", default=None)
+_calls_log = logging.getLogger("garmin_mcp.calls")
+_calls_log.setLevel(logging.INFO)
+_calls_log.propagate = False
+if not _calls_log.handlers:
+    _calls_log.addHandler(logging.StreamHandler())
+_PASS_THROUGH = {"_call", "_call_garmin", "_read", "connectapi", "download", "request",
+                 "on_call_tool"}
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_]{1,64}")
+_HTTP_CODE = re.compile(r"\b(?:HTTP(?: Error)?|status(?: code)?)\W{0,3}([45]\d\d)\b", re.I)
+_PARTIAL = re.compile(r"([A-Z][A-Za-z]*(?:Error|Exception|Timeout)): ")
+
+
+def _error_tag(exc: BaseException) -> str:
+    """P. ej. 'KeyError@garmin_get_hrv:2005' o 'GarminConnectConnectionError/503@_sleep:1810'."""
+    if type(exc).__name__ == "ToolError" and exc.__cause__ is not None:
+        exc = exc.__cause__     # FastMCP envuelve el error real
+    code, e, seen = None, exc, 0
+    while e is not None and seen < 4 and code is None:
+        hit = _HTTP_CODE.search(str(e))
+        code = hit.group(1) if hit else None
+        e, seen = e.__cause__ or e.__context__, seen + 1
+    where, tb = "", exc.__traceback__
+    while tb is not None:       # el último punto de este archivo, sin las funciones de paso
+        name = tb.tb_frame.f_code.co_name
+        if tb.tb_frame.f_code.co_filename == __file__ and name not in _PASS_THROUGH:
+            where = f"@{name if _SAFE_NAME.fullmatch(name) else 'lambda'}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return type(exc).__name__ + (f"/{code}" if code else "") + where
+
+
+def _log_call(tool: Any, rec: dict, t0: float, result: Any = None,
+              exc: Optional[BaseException] = None) -> None:
+    """Escribe la línea. Un fallo aquí nunca debe romper la herramienta."""
+    try:
+        name = str(tool)
+        name = name if _SAFE_NAME.fullmatch(name) else "desconocida"
+        data = result if isinstance(result, dict) else getattr(result, "structured_content", None)
+        data = data if isinstance(data, dict) else {}
+        extra = ""
+        if exc is not None:
+            state, extra = "error", f" tipo={_error_tag(exc)}"
+        elif data.get("error"):
+            state, extra = "error", f" tipo={rec['error'] or 'aviso'}"
+        elif result is not None and not isinstance(result, dict) and not hasattr(result, "content"):
+            state = "pendiente"         # tarea en segundo plano o confirmación al usuario
+        else:
+            state = "ok"
+            notes = data.get("_notes")
+            bad = [f"{k}:{hit.group(1)}" for k, v in (notes.items() if isinstance(notes, dict) else ())
+                   if _SAFE_NAME.fullmatch(str(k)) and (hit := _PARTIAL.match(str(v)))]
+            if bad:
+                state, extra = "parcial", " fallos=" + ",".join(bad[:6])
+        calls = list(rec["garmin"])
+        failed = sum(not ok for _, ok in calls)     # incluye los que la herramienta absorbe
+        line = (f"llamada herramienta={name} estado={state} ms={(time.perf_counter() - t0) * 1000:.0f} "
+                f"garmin={len(calls)} garmin_ms={sum(ms for ms, _ in calls):.0f}"
+                f"{f' garmin_fallos={failed}' if failed else ''}"
+                f"{' login=si' if rec['login'] else ''}{extra}")
+        (_calls_log.warning if state in ("error", "parcial") else _calls_log.info)(line)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _new_rec() -> dict:
+    return {"garmin": [], "login": False, "error": None}
+
+
+class _CallLog(Middleware):
+    async def on_call_tool(self, context, call_next):
+        rec, t0 = _new_rec(), time.perf_counter()
+        token = _call_rec.set(rec)
+        try:
+            result = await call_next(context)
+        except Exception as e:
+            _log_call(context.message.name, rec, t0, exc=e)
+            raise
+        finally:
+            _call_rec.reset(token)
+        _log_call(context.message.name, rec, t0, result=result)
+        return result
+
+
+mcp.add_middleware(_CallLog())
+
+
+def _parallel(jobs: list[tuple[str, Any]], workers: int = 3) -> dict[str, tuple[Any, Optional[Exception]]]:
+    """Consultas independientes a la vez: {clave: (valor, error)} en el orden pedido. Pocas en
+    paralelo, para no saturar Garmin Connect (muchas a la vez pueden bloquear la cuenta)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(fn):
+        try:
+            return fn(), None
+        except Exception as e:  # noqa: BLE001 — cada consulta falla por separado
+            return None, e
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [(k, pool.submit(contextvars.copy_context().run, one, fn)) for k, fn in jobs]
+        return {k: f.result() for k, f in futs}
+
+
+# --------------------------------------------------------------------------- #
 # Tareas en segundo plano y confirmaciones (MCP 2026: SEP-2663 y elicitación)
 # --------------------------------------------------------------------------- #
 # Las consultas largas (tendencias de años, rangos de readiness, análisis de VFC) se
@@ -235,7 +350,20 @@ def _bg_tool(**tool_kwargs):
     def deco(fn):
         @functools.wraps(fn)
         async def runner(*args, **kwargs):
-            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+            work = functools.partial(fn, *args, **kwargs)
+            if _call_rec.get() is not None:      # llamada normal: la registra _CallLog
+                return await anyio.to_thread.run_sync(work)
+            rec, t0 = _new_rec(), time.perf_counter()      # tarea en segundo plano
+            token = _call_rec.set(rec)
+            try:
+                out = await anyio.to_thread.run_sync(work)
+            except Exception as e:
+                _log_call(fn.__name__, rec, t0, exc=e)
+                raise
+            finally:
+                _call_rec.reset(token)
+            _log_call(fn.__name__, rec, t0, result=out)
+            return out
 
         mcp.tool(task=_TASKS, **tool_kwargs)(runner)
         return fn
@@ -368,6 +496,8 @@ def _login(force_credentials: bool = False) -> Garmin:
         raise GarminConnectAuthenticationError(
             f"Inicio de sesión en pausa {max(1, round(left / 60))} min más tras un rechazo de "
             f"Garmin ({_login_pause_reason}). Se reintenta solo al terminar la pausa.")
+    if (rec := _call_rec.get()) is not None:
+        rec["login"] = True
     try:
         client = _build_client(force_credentials=force_credentials)
     except Exception as exc:
@@ -582,6 +712,18 @@ def _reset_client() -> None:
 
 
 def _call(method: str, *args, **kwargs) -> Any:
+    """_call_garmin midiendo cuánto tarda, para el registro de llamadas."""
+    t0, ok = time.perf_counter(), False
+    try:
+        out = _call_garmin(method, *args, **kwargs)
+        ok = True
+        return out
+    finally:
+        if (rec := _call_rec.get()) is not None:
+            rec["garmin"].append(((time.perf_counter() - t0) * 1000, ok))
+
+
+def _call_garmin(method: str, *args, **kwargs) -> Any:
     """Llama un método del cliente. Si la auth falla (p. ej. token caducado o
     invalidado por un cambio de contraseña), reconstruye forzando login con
     credenciales —auto-recuperación— y reintenta una vez."""
@@ -629,6 +771,8 @@ def _scrub(text: Any) -> str:
 
 def _err(e: Exception) -> dict:
     """Mensajes de error accionables (detalle limpio de datos sensibles)."""
+    if (rec := _call_rec.get()) is not None:
+        rec["error"] = _error_tag(e)
     if isinstance(e, ValueError):
         return {"error": _scrub(e)}
     if isinstance(e, GarminConnectAuthenticationError):
@@ -1663,13 +1807,6 @@ def garmin_morning_check(date: Optional[str] = None) -> dict:
     cdate = _d(date)
     out: dict[str, Any] = {"date": cdate, "_notes": {}}
 
-    def _sub(key: str, fn):
-        try:
-            out[key] = fn()
-        except Exception as e:  # noqa: BLE001
-            out[key] = None
-            out["_notes"][key] = f"{type(e).__name__}: {_scrub(e)}"
-
     def _readiness():
         r = _call("get_training_readiness", cdate)
         return _strip(r[0]) if isinstance(r, list) and r else _strip(r)
@@ -1687,11 +1824,10 @@ def garmin_morning_check(date: Optional[str] = None) -> dict:
     def _sleep():
         data = _call("get_sleep_data", cdate) or {}
         skin = _skin_from_sleep(data)
-        if skin["deviation_c"] is not None:
-            out["skin_temp"] = {"deviation_c": skin["deviation_c"],
-                                "calibration_days": skin["calibration_days"]}
         s = data.get("dailySleepDTO", {}) or {}
-        return {
+        skin_out = None if skin["deviation_c"] is None else {
+            "deviation_c": skin["deviation_c"], "calibration_days": skin["calibration_days"]}
+        return skin_out, {
             "sleep_score": (s.get("sleepScores") or {}).get("overall", {}).get("value"),
             "duration_h": round(s.get("sleepTimeSeconds", 0) / 3600.0, 1)
             if s.get("sleepTimeSeconds") else None,
@@ -1711,12 +1847,17 @@ def garmin_morning_check(date: Optional[str] = None) -> dict:
                     "min": min(vals) if vals else None}
         return None
 
-    _sub("training_readiness", _readiness)
-    _sub("hrv", _hrv)
-    _sub("resting_hr", _rhr)
-    _sub("sleep", _sleep)
-    _sub("body_battery", _bb)
-    _sub("cycle", lambda: _cycle_brief(cdate))
+    got = _parallel([("training_readiness", _readiness), ("hrv", _hrv), ("resting_hr", _rhr),
+                     ("sleep", _sleep), ("body_battery", _bb),
+                     ("cycle", lambda: _cycle_brief(cdate))])
+    for key, (val, err) in got.items():
+        if err is not None:
+            out["_notes"][key] = f"{type(err).__name__}: {_scrub(err)}"
+        elif key == "sleep":
+            skin, val = val
+            if skin:
+                out["skin_temp"] = skin
+        out[key] = val
     if out.get("cycle") is None and "cycle" not in out["_notes"]:
         out.pop("cycle", None)
 
@@ -4764,7 +4905,10 @@ def _per_day(fn, isos: list[str]) -> dict[str, dict]:
             return iso, None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return {iso: rec for iso, rec in pool.map(one, isos) if rec and not _all_null(rec)}
+        # Con el contexto de la llamada, para que el registro cuente también estas consultas.
+        futs = [pool.submit(contextvars.copy_context().run, one, iso) for iso in isos]
+        return {iso: rec for iso, rec in (f.result() for f in futs)
+                if rec and not _all_null(rec)}
 
 
 def _daily_series(metric: str, d0: _date, d1: _date, force_per_day: bool = False):
@@ -8407,7 +8551,8 @@ def _skin_series(d0: _date, d1: _date) -> dict:
         return {"nights": [], "checked": len(recent), "supported": False}
     if older:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            got += [n for n in pool.map(_skin_night, older) if n]
+            futs = [pool.submit(contextvars.copy_context().run, _skin_night, x) for x in older]
+            got += [n for n in (f.result() for f in futs) if n]
     got.sort(key=lambda n: n["date"])
     return {"nights": got, "checked": len(isos), "supported": True}
 

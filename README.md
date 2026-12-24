@@ -160,6 +160,19 @@ Your copy does **not** update by itself when this repo changes.
 
 Your URL, credentials and secret stay the same across updates.
 
+## Logs
+
+Your host's logs get one line per tool call, for example
+`llamada herramienta=garmin_get_hrv estado=ok ms=310 garmin=1 garmin_ms=300`:
+
+- `estado`: `ok`, `parcial` (a block is missing, see `fallos`), `error` (see `tipo`: error type, HTTP
+  code and code line) or `pendiente` (waiting for your confirmation, or a background
+  task, which writes a second line when it ends).
+- `ms` is the total time, `garmin` the number of Garmin queries and `garmin_ms` the sum of their times.
+  `garmin_fallos` counts failed queries; `login=si` means it had to sign in.
+
+Arguments, answers and error texts are never logged. See [SECURITY.md](SECURITY.md).
+
 ## Important
 
 - **Unofficial access.** This uses [`python-garminconnect`](https://github.com/cyberjunky/python-garminconnect),
